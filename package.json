@@ -1,6 +1,7 @@
 {
   "name": "tosh",
   "private": true,
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
   "workspaces": ["ui"],
   "scripts": {
     "mac": "cd apps/macos && tauri dev",
