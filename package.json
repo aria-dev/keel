@@ -1,0 +1,13 @@
+{
+  "name": "tosh",
+  "private": true,
+  "workspaces": ["ui"],
+  "scripts": {
+    "mac": "cd apps/macos && tauri dev",
+    "mac:build": "cd apps/macos && tauri build",
+    "windows": "cd apps/windows && tauri dev",
+    "windows:build": "cd apps/windows && tauri build",
+    "check": "npm run build -w ui && cargo test && cargo clippy --workspace --all-targets -- -D warnings"
+  },
+  "devDependencies": { "@tauri-apps/cli": "^2.13.1" }
+}

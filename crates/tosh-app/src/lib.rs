@@ -1,0 +1,72 @@
+//! The application shared by every platform. The shells under `apps/` only
+//! supply configuration and call [`run`].
+
+#[cfg(target_os = "macos")]
+mod menu;
+mod sessions;
+mod vault;
+
+use std::path::PathBuf;
+
+use tauri::Manager;
+
+pub(crate) struct AppState {
+    pub vault: vault::VaultSlot,
+    pub sessions: sessions::Sessions,
+    pub vault_path: PathBuf,
+}
+
+pub fn run(context: tauri::Context) {
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu::build).on_menu_event(menu::on_event);
+    builder
+        .setup(|app| {
+            let dir = data_dir(app.handle())?;
+            std::fs::create_dir_all(&dir)?;
+            app.manage(AppState {
+                vault: Default::default(),
+                sessions: Default::default(),
+                vault_path: dir.join("vault.json"),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            vault::vault_status,
+            vault::vault_create,
+            vault::vault_unlock,
+            vault::vault_recover,
+            vault::vault_lock,
+            vault::get_tree,
+            vault::save_project,
+            vault::delete_project,
+            vault::save_folder,
+            vault::delete_folder,
+            vault::save_host,
+            vault::delete_host,
+            vault::move_host,
+            vault::move_folder,
+            vault::import_ssh_config,
+            vault::generate_key,
+            vault::import_key,
+            vault::delete_key,
+            vault::save_snippet,
+            vault::delete_snippet,
+            vault::forget_host_key,
+            sessions::ssh_connect,
+            sessions::ssh_write,
+            sessions::ssh_resize,
+            sessions::ssh_close,
+        ])
+        .run(context)
+        .expect("failed to start Tosh");
+}
+
+fn data_dir(app: &tauri::AppHandle) -> tauri::Result<PathBuf> {
+    // Debug builds can use a throwaway directory so testing never touches real data.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("TOSH_DATA_DIR") {
+        return Ok(dir.into());
+    }
+    app.path().app_data_dir()
+}

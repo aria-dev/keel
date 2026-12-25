@@ -1,0 +1,24 @@
+//! Data model and encrypted storage. No networking, no UI.
+
+mod crypto;
+mod model;
+mod vault;
+
+pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, Snippet, SshKey, new_id};
+pub use vault::Vault;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("wrong password or recovery key")]
+    WrongSecret,
+    #[error("the vault file is damaged or from a newer version of Tosh")]
+    Corrupt,
+    #[error("a vault already exists")]
+    AlreadyExists,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("storage error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

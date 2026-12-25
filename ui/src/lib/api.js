@@ -1,0 +1,33 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+
+export const api = {
+  status: () => invoke('vault_status'),
+  create: (password) => invoke('vault_create', { password }),
+  unlock: (password) => invoke('vault_unlock', { password }),
+  recover: (recovery, password) => invoke('vault_recover', { recovery, password }),
+  lock: (keepSessions) => invoke('vault_lock', { keepSessions }),
+  tree: () => invoke('get_tree'),
+  saveProject: (id, name) => invoke('save_project', { id, name }),
+  deleteProject: (id) => invoke('delete_project', { id }),
+  saveFolder: (folder) => invoke('save_folder', { folder }),
+  deleteFolder: (id) => invoke('delete_folder', { id }),
+  saveHost: (host) => invoke('save_host', { host }),
+  deleteHost: (id) => invoke('delete_host', { id }),
+  importSshConfig: (projectId) => invoke('import_ssh_config', { projectId }),
+  moveHost: (id, folderId, before) => invoke('move_host', { id, folderId, before }),
+  moveFolder: (id, parentId, before) => invoke('move_folder', { id, parentId, before }),
+  saveSnippet: (id, name, command) => invoke('save_snippet', { id, name, command }),
+  deleteSnippet: (id) => invoke('delete_snippet', { id }),
+  generateKey: (name) => invoke('generate_key', { name }),
+  importKey: (name, privateKey, passphrase) => invoke('import_key', { name, privateKey, passphrase }),
+  deleteKey: (id) => invoke('delete_key', { id }),
+  forgetHostKey: (hostId) => invoke('forget_host_key', { hostId }),
+  connect: (hostId, cols, rows, trust, onMessage) => {
+    const onEvent = new Channel();
+    onEvent.onmessage = onMessage;
+    return invoke('ssh_connect', { hostId, cols, rows, trust, onEvent });
+  },
+  write: (sessionId, data) => invoke('ssh_write', { sessionId, data }),
+  resize: (sessionId, cols, rows) => invoke('ssh_resize', { sessionId, cols, rows }),
+  close: (sessionId) => invoke('ssh_close', { sessionId }),
+};

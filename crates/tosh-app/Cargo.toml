@@ -1,0 +1,12 @@
+[package]
+name = "tosh-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tauri.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tosh-core.workspace = true
+tosh-ssh.workspace = true
+data-encoding = "2"

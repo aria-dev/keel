@@ -1,0 +1,70 @@
+# Tosh
+
+A personal SSH client with an encrypted vault. Rust core, Tauri 2 shells, Svelte and xterm.js UI.
+
+## Layout
+
+| Folder | What it holds |
+|---|---|
+| `crates/tosh-core` | Data model and encrypted vault |
+| `crates/tosh-ssh` | SSH sessions and key handling |
+| `crates/tosh-app` | Commands shared by every platform |
+| `ui` | Screens shared by every platform |
+| `apps/{macos,windows,android,ios}` | Per-platform shell, config and packaging |
+| `server` | Sync server (not built yet) |
+
+## Build
+
+Needs Rust 1.88+ and Node 20+. Run `npm install` once.
+
+| | macOS | Windows |
+|---|---|---|
+| Develop | `npm run mac` | `npm run windows` |
+| Installer | `npm run mac:build` | `npm run windows:build` |
+
+Windows also needs the Visual Studio Build Tools (C++ workload) and WebView2.
+Output goes to `target/release/bundle/`.
+
+`npm run check` builds the UI, runs the tests and lints.
+
+## Signing in
+
+"Automatic" does what `ssh` does: keyless login (Tailscale SSH), key files from `~/.ssh/config`, then the SSH agent.
+The address can be a `Host` name from your SSH config, and "Import SSH config" adds them all.
+`ProxyJump` and `ProxyCommand` are not supported yet. Passphrase-protected key files work only through the agent.
+
+## Groups, locking and reconnecting
+
+A group can set a username, port and sign-in method. A host's own value wins, then its group's, then parent groups', then your SSH config.
+Auto-lock (15 minutes by default) hides the app and keeps sessions running; the Lock button closes them.
+Press Enter in a closed session to reconnect.
+
+## Mosh and tmux (macOS only)
+
+Set either on a host or a group.
+
+- **tmux** attaches to a session named `tosh` on the host, so work survives a disconnect. Tabs to the same host share it. The host needs `tmux`.
+- **Mosh** survives sleep and network changes. It needs `brew install mosh` here, `mosh-server` on the host and UDP ports 60000-61000 open (open already over Tailscale). Mosh keeps no scrollback.
+
+## Snippets
+
+Save commands under Snippets. In a session, the Snippets button lists them: Paste types the command, Run also presses Enter.
+
+## Shortcuts
+
+| | macOS | Windows |
+|---|---|---|
+| Close tab | ⌘W | Ctrl+Shift+W |
+| Collapse sidebar | ⌘B | Ctrl+Shift+B |
+| Copy / paste in terminal | ⌘C / ⌘V | Ctrl+C with a selection, or Ctrl+Shift+C / Ctrl+V |
+
+## Security
+
+- The vault is encrypted with XChaCha20-Poly1305. Its key is wrapped by your master password (Argon2id) and by a recovery key.
+- Saved passwords and private keys are never sent back to the UI.
+- Unknown host keys need your approval; changed ones are flagged.
+- Vault file: `~/Library/Application Support/dev.tosh.app/vault.json` (Windows: `%APPDATA%\dev.tosh.app\`).
+
+## Not yet done
+
+Sync, SFTP, port forwarding, keyboard-interactive (OTP) login, SSH certificates, mosh and tmux outside macOS.
