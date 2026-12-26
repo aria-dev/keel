@@ -24,7 +24,7 @@ export async function syncNow() {
   sync.busy = true;
   try {
     const outcome = await api.syncNow();
-    sync.error = '';
+    sync.error = outcome.problems.join(' ');
     if (outcome.changed) await changed();
   } catch (e) {
     sync.error = String(e);

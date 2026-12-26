@@ -160,8 +160,15 @@ pub(crate) async fn sync_sign_out(state: State<'_, AppState>, discard: bool) -> 
     let (vault, vault_path, path) = (Arc::clone(&state.vault), state.vault_path.clone(), state.sync_path.clone());
     let signed_in = Arc::clone(&state.signed_in);
     let result = exclusive(&state, move || {
-        if !discard && let Err(error) = tosh_sync::sync(&vault, &path) {
-            return Ok(SignedOut::Unsynced { reason: error.to_string() });
+        if !discard {
+            // A share left behind would lose our edits to it, like a failed sync.
+            let unsynced = match tosh_sync::sync(&vault, &path) {
+                Ok(outcome) => (!outcome.unsynced.is_empty()).then(|| outcome.unsynced.join(" ")),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(reason) = unsynced {
+                return Ok(SignedOut::Unsynced { reason });
+            }
         }
         tosh_sync::sign_out(&vault, &vault_path, &path)?;
         *pending(&signed_in) = None;

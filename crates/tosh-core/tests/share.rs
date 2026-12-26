@@ -146,6 +146,87 @@ fn a_share_cannot_reach_outside_itself() {
     assert!(data.keys == keys);
 }
 
+/// The same share as someone else's vault records it.
+fn received(kind: Root, root: &str) -> Link {
+    let mut link = link(kind, root);
+    link.mine = false;
+    link
+}
+
+#[test]
+fn a_new_share_may_not_name_what_we_already_have() {
+    let own = owner();
+    let incoming = |data: Data| own.claims_ours(&data);
+    let one = |folders, hosts, keys| Data {
+        folders,
+        hosts,
+        keys,
+        ..Default::default()
+    };
+    assert!(incoming(one(vec![folder("shared", None)], vec![], vec![])));
+    assert!(incoming(one(vec![], vec![host("private", None)], vec![])));
+    let mut forged = own.keys[0].clone();
+    forged.private_key = "anything".into();
+    assert!(incoming(one(vec![], vec![], vec![forged])));
+    // A second share may carry a key that an earlier one already brought.
+    assert!(!incoming(one(vec![folder("new", None)], vec![], vec![own.keys[0].clone()])));
+}
+
+#[test]
+fn an_update_cannot_borrow_one_of_our_keys() {
+    let mut data = owner();
+    let link = link(Root::Host, "a");
+    data.hosts[0].auth = Auth::Password { password: "x".into() };
+    let view = data.extract(&received(Root::Host, "a"));
+    // The other side names our unused key and sends a stand-in for it.
+    let mut hostile = view.clone();
+    let mut stand_in = data.keys[1].clone();
+    stand_in.private_key = "anything".into();
+    hostile.keys.push(stand_in);
+    hostile.hosts[0].auth = Auth::Key { key_id: "unused".into() };
+    data.apply_share(&link, &view, &hostile, "p");
+    assert!(data.extract(&link).keys.iter().all(|k| k.id != "unused"));
+}
+
+#[test]
+fn a_member_who_moves_a_share_does_not_add_their_own_secrets_to_it() {
+    for (kind, root) in [(Root::Folder, "shared"), (Root::Host, "a")] {
+        let owned = owner().extract(&link(kind, root));
+        let theirs = received(kind, root);
+        let mut group = folder("private-group", None);
+        group.username = "me".into();
+        group.port = Some(2222);
+        group.auth = Some(Auth::Password { password: "my-own-secret".into() });
+        let mut member = Data::default();
+        member.apply_share(&theirs, &Data::default(), &owned, "p");
+        member.upsert_folder(group);
+        match kind {
+            // Ahead of its subgroup, so the order within the share stays.
+            Root::Folder => member
+                .move_folder(root, Some("private-group".into()), Some("nested"))
+                .unwrap(),
+            Root::Host => member.move_host(root, Some("private-group".into()), None).unwrap(),
+        }
+        // Unchanged, so what the owner settled into it is still there.
+        assert!(member.extract(&theirs) == owned);
+    }
+}
+
+#[test]
+fn what_is_left_of_an_ended_share_becomes_our_own() {
+    let link = received(Root::Folder, "shared");
+    let agreed = owner().extract(&link);
+    let mut member = Data::default();
+    member.apply_share(&link, &Data::default(), &agreed, "p");
+    // Deleting the shared group moves what was in it up.
+    member.delete_folder("shared");
+    member.disown(&agreed);
+    assert_eq!((member.folders.len(), member.hosts.len()), (1, 2));
+    assert!(!member.claims_ours(&agreed));
+    let nested = &member.folders[0];
+    assert!(member.hosts.iter().any(|h| h.folder_id.as_ref() == Some(&nested.id)));
+}
+
 #[test]
 fn shares_may_not_overlap() {
     let mut data = owner();

@@ -341,3 +341,179 @@ fn a_group_is_shared_edited_and_withdrawn() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_share_cannot_claim_our_items_and_a_bad_one_does_not_hold_back_the_rest() {
+    let dir = std::env::temp_dir().join(format!("tosh-claim-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+
+    let asha = Device::new(&dir, &provider, &server, "asha");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    let project = || Project {
+        id: "work".into(),
+        name: "Work".into(),
+    };
+    let group = |id: &str| Folder {
+        id: id.into(),
+        project_id: "work".into(),
+        name: id.into(),
+        ..Default::default()
+    };
+    ben.update(|d| {
+        d.upsert_project(project());
+        d.upsert_folder(group("own"));
+        let mut mine = host("bens", "own");
+        mine.auth = Auth::Password {
+            password: "bens-password".into(),
+        };
+        d.upsert_host(mine);
+    })
+    .unwrap();
+    ben.sync();
+
+    // Asha has learnt the ID of one of Ben's groups and shares under it.
+    asha.update(|d| {
+        d.upsert_project(project());
+        d.upsert_folder(group("own"));
+        d.upsert_folder(group("first"));
+        d.upsert_folder(group("second"));
+        d.upsert_host(host("web", "first"));
+        d.upsert_host(host("db", "second"));
+    })
+    .unwrap();
+    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
+    let share = |root: &str| tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person, true).unwrap();
+    let outcome = |device: &Device| tosh_sync::sync(&device.slot, &device.sync).unwrap();
+    share("own");
+    for _ in 0..2 {
+        let refused = outcome(&ben);
+        assert_eq!((refused.problems.len(), refused.unsynced.len()), (1, 0));
+    }
+    asha.sync();
+    assert_eq!(ben.labels(), ["bens"]);
+    assert!(ben.data().shares.is_empty());
+    assert_eq!(asha.labels(), ["web", "db"], "nothing of Ben's reached Asha");
+
+    // One refused share does not stop another arriving, nor does a damaged one.
+    share("first");
+    assert_eq!(outcome(&ben).problems.len(), 1);
+    assert_eq!(ben.labels(), ["bens", "web"]);
+    let first = ben.data().shares[0].id.clone();
+    let doc = dir.join("server/shares").join(&first).join("doc.json");
+    let good = std::fs::read(&doc).unwrap();
+    std::fs::write(&doc, r#"{"revision":99,"doc":"damaged"}"#).unwrap();
+    share("second");
+    let failed = outcome(&ben);
+    assert_eq!((failed.problems.len(), failed.unsynced.len()), (2, 1));
+    assert_eq!(ben.labels(), ["bens", "web", "db"]);
+    std::fs::write(&doc, good).unwrap();
+
+    // Ben's second device, which gets the shares with his vault, accepts them.
+    let slot = Mutex::new(None);
+    let sync = dir.join("laptop-sync.json");
+    *provider.person.lock().unwrap() = "ben".into();
+    let mut session = sign_in(&provider, &server);
+    let vault = tosh_sync::restore(
+        &dir.join("laptop.json"),
+        &sync,
+        &server,
+        Credential::Account(&mut session),
+        "a long password",
+    )
+    .unwrap();
+    *slot.lock().unwrap() = Some(vault);
+    let laptop = Device { slot, sync };
+    assert_eq!(outcome(&laptop).problems.len(), 1, "only the refused one");
+    assert_eq!(laptop.data().shares.len(), 2);
+
+    // Ben deletes his copy of a shared group, keeping its host, and is added again.
+    ben.update(|d| d.delete_folder("first")).unwrap();
+    ben.sync();
+    assert_eq!(ben.data().shares.len(), 1);
+    share("first");
+    assert_eq!(outcome(&ben).problems.len(), 1, "only the refused one");
+    assert_eq!(ben.data().shares.len(), 2);
+    assert_eq!(ben.labels().iter().filter(|l| *l == "web").count(), 2);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
+    let dir = std::env::temp_dir().join(format!("tosh-refused-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+
+    let asha = Device::new(&dir, &provider, &server, "asha");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    let project = || Project {
+        id: "work".into(),
+        name: "Work".into(),
+    };
+    let group = |id: &str, parent: Option<&str>| Folder {
+        id: id.into(),
+        project_id: "work".into(),
+        parent_id: parent.map(Into::into),
+        name: id.into(),
+        ..Default::default()
+    };
+    ben.update(|d| {
+        d.upsert_project(project());
+        d.upsert_folder(group("own", None));
+    })
+    .unwrap();
+    ben.sync();
+    asha.update(|d| {
+        d.upsert_project(project());
+        d.upsert_folder(group("x", None));
+    })
+    .unwrap();
+    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "x", &person, false).unwrap();
+    ben.sync();
+
+    // A later update names Ben's group, then the share ends.
+    asha.update(|d| d.upsert_folder(group("own", Some("x")))).unwrap();
+    asha.sync();
+    ben.sync();
+    let id = asha.data().shares[0].id.clone();
+    tosh_sync::leave(&asha.slot, &asha.sync, &id).unwrap();
+    ben.sync();
+    let held: Vec<_> = ben.data().folders.iter().map(|f| f.id.clone()).collect();
+    assert_eq!(held, ["own"], "Ben's group keeps its ID");
+
+    // A host moved between two shares is not deleted by an editor who sees the
+    // arrival before the departure.
+    asha.update(|d| {
+        d.upsert_folder(group("y", None));
+        d.upsert_folder(group("z", None));
+        d.upsert_host(host("web", "y"));
+    })
+    .unwrap();
+    for root in ["y", "z"] {
+        tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person, true).unwrap();
+    }
+    ben.sync();
+    for (from, to) in [("y", "z"), ("z", "y")] {
+        asha.update(|d| d.move_host("web", Some(to.into()), None).unwrap()).unwrap();
+        asha.sync();
+        ben.sync();
+        ben.sync();
+        asha.sync();
+        assert_eq!(asha.labels(), ["web"], "moved from {from}");
+        assert_eq!(ben.labels(), ["web"], "moved from {from}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

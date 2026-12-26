@@ -74,6 +74,11 @@ pub struct Outcome {
     /// Whether the local vault changed.
     pub changed: bool,
     pub conflicts: usize,
+    /// Shares that could not be brought up to date, and why.
+    pub problems: Vec<String>,
+    /// Those of them on shares in the vault, where changes may not have been sent.
+    #[serde(skip)]
+    pub unsynced: Vec<String>,
 }
 
 type Slot = Mutex<Option<Vault>>;
@@ -249,7 +254,7 @@ pub fn connect(
     let synced = exchange(slot, path, &client, settings)?;
     Ok(Outcome {
         changed: outcome.changed || synced.changed,
-        conflicts: synced.conflicts,
+        ..synced
     })
 }
 
@@ -296,8 +301,10 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
         let mut current = self::settings(slot, path)?;
         match share::exchange(slot, path, &client, &mut current) {
             // What arrived, and our key, belong in the personal vault too.
-            Ok(changed) => {
-                if changed {
+            Ok(shared) => {
+                outcome.problems = shared.problems;
+                outcome.unsynced = shared.unsynced;
+                if shared.changed {
                     let again = exchange(slot, path, &client, current)?;
                     outcome.conflicts += again.conflicts;
                     outcome.changed = true;

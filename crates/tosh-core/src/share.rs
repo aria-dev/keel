@@ -5,6 +5,8 @@
 //! between members; the key reaches each of them sealed to their public key,
 //! so the server can read neither.
 
+use std::collections::HashMap;
+
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
 use data_encoding::{BASE64, HEXUPPER};
@@ -13,7 +15,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key, Sealed};
-use crate::{Auth, Data, Error, Folder, Host, Result};
+use crate::{Auth, Data, Error, Folder, Host, Result, SshKey, new_id};
 
 /// A person's key pair, kept inside their vault so all their devices have it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -186,7 +188,8 @@ impl Data {
     }
 
     /// The part of the vault a share covers, independent of where this member
-    /// keeps it. Empty once the shared group or host is gone.
+    /// keeps it. Empty once the shared group or host is gone. Only the owner's
+    /// groups add to it: a member's own defaults and secrets stay theirs.
     pub fn extract(&self, link: &Link) -> Data {
         let mut part = Data {
             schema: crate::SCHEMA,
@@ -199,7 +202,9 @@ impl Data {
                     let mut folder = folder.clone();
                     if folder.id == link.root {
                         let above = folder.parent_id.take();
-                        self.settle(above.as_deref(), &mut folder);
+                        if link.mine {
+                            self.settle(above.as_deref(), &mut folder);
+                        }
                     }
                     folder.project_id.clear();
                     part.folders.push(folder);
@@ -222,13 +227,15 @@ impl Data {
                         tmux: host.tmux,
                         ..Default::default()
                     };
-                    self.settle(host.folder_id.as_deref(), &mut taken);
+                    let above = host.folder_id.take();
+                    if link.mine {
+                        self.settle(above.as_deref(), &mut taken);
+                    }
                     host.username = taken.username;
                     host.port = taken.port;
                     host.auth = taken.auth.unwrap_or_default();
                     host.mosh = taken.mosh;
                     host.tmux = taken.tmux;
-                    host.folder_id = None;
                     host.project_id.clear();
                     part.hosts.push(host);
                 }
@@ -263,6 +270,53 @@ impl Data {
         })
     }
 
+    /// Whether a share that is new to this vault names anything already in it.
+    /// Accepting it would send our own items to its members on the next sync.
+    pub fn claims_ours(&self, contents: &Data) -> bool {
+        let folder = |f: &Folder| self.folders.iter().any(|own| own.id == f.id);
+        let host = |h: &Host| self.hosts.iter().any(|own| own.id == h.id);
+        contents.folders.iter().any(folder)
+            || contents.hosts.iter().any(host)
+            || contents.keys.iter().any(|k| self.claims_key(k))
+    }
+
+    /// Whether `key` takes the ID of a key of ours without holding its secret.
+    /// The same key arriving again, say in a second share, is not a claim.
+    fn claims_key(&self, key: &SshKey) -> bool {
+        self.keys
+            .iter()
+            .any(|own| own.id == key.id && (own.private_key != key.private_key || own.passphrase != key.passphrase))
+    }
+
+    /// Gives new IDs to what is left here of a share that has ended, such as
+    /// hosts that moved up when a member deleted the shared group. They are our
+    /// own now, and the old IDs would get the same share refused next time.
+    pub fn disown(&mut self, agreed: &Data) {
+        let others: Vec<Data> = self.shares.iter().filter(|l| !l.mine).map(|l| self.extract(l)).collect();
+        let folders = agreed.folders.iter().map(|f| &f.id).filter(|id| {
+            self.folders.iter().any(|f| &f.id == *id) && !others.iter().any(|o| o.folders.iter().any(|f| &f.id == *id))
+        });
+        let hosts = agreed.hosts.iter().map(|h| &h.id).filter(|id| {
+            self.hosts.iter().any(|h| &h.id == *id) && !others.iter().any(|o| o.hosts.iter().any(|h| &h.id == *id))
+        });
+        let renamed: HashMap<String, String> = folders.chain(hosts).map(|id| (id.clone(), new_id())).collect();
+        let rename = |id: &mut String| {
+            if let Some(new) = renamed.get(id) {
+                id.clone_from(new);
+            }
+        };
+        for folder in &mut self.folders {
+            rename(&mut folder.id);
+            folder.parent_id.iter_mut().for_each(rename);
+        }
+        for host in &mut self.hosts {
+            rename(&mut host.id);
+            host.folder_id.iter_mut().for_each(rename);
+        }
+        // We may since have shared one of them ourselves.
+        self.shares.iter_mut().for_each(|l| rename(&mut l.root));
+    }
+
     /// Someone else wrote `after`, so only what stays inside the share is
     /// taken from it: nothing may replace, move into or use what is outside.
     fn confined(&self, link: &Link, before: &Data, after: &Data) -> Data {
@@ -271,6 +325,8 @@ impl Data {
         let host_outside = |id: &str| self.hosts.iter().any(|h| h.id == id) && !before.hosts.iter().any(|h| h.id == id);
         part.folders.retain(|f| !folder_outside(&f.id));
         part.hosts.retain(|h| !host_outside(&h.id));
+        part.keys
+            .retain(|k| before.keys.iter().any(|b| b.id == k.id) || !self.claims_key(k));
         let folders: Vec<String> = part.folders.iter().map(|f| f.id.clone()).collect();
         let keys: Vec<String> = part.keys.iter().map(|k| k.id.clone()).collect();
         let inside = |id: &Option<String>| id.as_ref().is_some_and(|id| folders.contains(id));
@@ -284,8 +340,9 @@ impl Data {
 
     /// Brings this vault's copy of a share from `before` (as extracted) to
     /// `after`. Only what differs is written, so settings the owner inherits
-    /// stay inherited. New arrivals go to `project`.
-    pub fn apply_share(&mut self, link: &Link, before: &Data, after: &Data, project: &str) {
+    /// stay inherited. New arrivals go to `project`. Returns what of `after`
+    /// was accepted: only that may be remembered as agreed.
+    pub fn apply_share(&mut self, link: &Link, before: &Data, after: &Data, project: &str) -> Data {
         let place = match link.kind {
             Root::Folder => self
                 .folders
@@ -299,7 +356,8 @@ impl Data {
                 .map(|h| (h.project_id.clone(), h.folder_id.clone())),
         };
         let (project, above) = place.unwrap_or_else(|| (project.into(), None));
-        let after = &self.confined(link, before, after);
+        let accepted = self.confined(link, before, after);
+        let after = &accepted;
 
         for folder in &after.folders {
             if before.folders.contains(folder) {
@@ -351,6 +409,7 @@ impl Data {
         reorder(&mut self.folders, &after.folders, |f| &f.id);
         reorder(&mut self.hosts, &after.hosts, |h| &h.id);
         reorder(&mut self.keys, &after.keys, |k| &k.id);
+        accepted
     }
 
     /// Refuses a change to anything this vault may only view.

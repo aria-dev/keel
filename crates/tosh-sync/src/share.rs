@@ -9,7 +9,7 @@ use serde_json::json;
 use tosh_core::{Data, Identity, Link, Project, Root, fingerprint, merge, new_id};
 
 use crate::client::Client;
-use crate::{Error, Settings, Slot, authorised, lock, save, settings};
+use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
 
 const RECEIVED: &str = "Shared with me";
 
@@ -94,8 +94,9 @@ fn received_project(data: &mut Data) -> String {
     id
 }
 
-/// Forgets a share. What others gave us goes with it; our own stays.
-fn drop_link(data: &mut Data, id: &str) {
+/// Forgets a share. What others gave us goes with it; our own stays, including
+/// anything from the share (as last `agreed`) that we took out of it.
+fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
     let Some(at) = data.shares.iter().position(|l| l.id == id) else {
         return;
     };
@@ -111,15 +112,18 @@ fn drop_link(data: &mut Data, id: &str) {
         if let Some(project) = data.projects.iter().find(|p| emptied(p)).map(|p| p.id.clone()) {
             data.delete_project(&project);
         }
+        if let Some(agreed) = agreed {
+            data.disown(agreed);
+        }
     }
 }
 
-/// Brings every share up to date in both directions. Returns whether the vault
-/// changed.
-pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut Settings) -> Result<bool, Error> {
+/// Brings every share up to date in both directions. One that fails is reported
+/// and does not hold back the others.
+pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut Settings) -> Result<Outcome, Error> {
     let before = data(slot)?;
     let (identity, me) = publish(slot, client)?;
-    let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
+    let mut listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
 
     // Gone from the server: ended by its owner, or we were removed.
     let gone: Vec<String> = data(slot)?
@@ -128,73 +132,114 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
         .filter(|l| !listed.iter().any(|s| s.id == l.id))
         .map(|l| l.id.clone())
         .collect();
-    edit(slot, |d| gone.iter().for_each(|id| drop_link(d, id)))?;
+    edit(slot, |d| {
+        gone.iter()
+            .for_each(|id| drop_link(d, id, settings.shares.get(id)))
+    })?;
     for id in &gone {
         settings.shares.remove(id);
     }
 
+    // Known shares first: an item may have moved from one of them to a new one.
+    let known = data(slot)?.shares;
+    listed.sort_by_key(|s| !known.iter().any(|l| l.id == s.id));
+    let mut outcome = Outcome::default();
     for entry in &listed {
-        let known = data(slot)?.shares.iter().find(|l| l.id == entry.id).cloned();
-        let url = format!("/v1/shares/{}", entry.id);
-        let Some(mut link) = known else {
-            // Our own share that this vault no longer mentions is left alone.
-            if !entry.mine {
-                let remote: Document = parse(client.call("GET", &url, None)?)?;
-                let arrived = Link::received(
-                    &identity,
-                    entry.id.clone(),
-                    &entry.sealed_key,
-                    entry.owner.clone(),
-                    entry.editor,
-                    &remote.doc,
-                )?;
-                if let Some((link, contents)) = arrived {
-                    edit(slot, |d| {
-                        let project = received_project(d);
-                        d.apply_share(&link, &Data::default(), &contents, &project);
-                        d.shares.push(link);
-                    })?;
-                    settings.shares.insert(entry.id.clone(), contents);
-                }
+        if let Err(error) = update(slot, client, settings, &identity, &me, entry) {
+            let whose = if entry.mine { "you" } else { &entry.owner };
+            let problem = format!("Share from {whose}: {error}.");
+            // A refused share never reached the vault, so has nothing to lose.
+            if known.iter().any(|l| l.id == entry.id) {
+                outcome.unsynced.push(problem.clone());
             }
-            continue;
-        };
-
-        link.editor = entry.editor;
-        if !data(slot)?.has_root(&link) {
-            // The owner deleted what was shared, or a member deleted their copy.
-            let target = if link.mine { url.clone() } else { format!("{url}/members/{me}") };
-            client.call("DELETE", &target, None)?;
-            edit(slot, |d| drop_link(d, &link.id))?;
-            settings.shares.remove(&link.id);
-            continue;
+            outcome.problems.push(problem);
         }
-
-        let remote: Document = parse(client.call("GET", &url, None)?)?;
-        let theirs = link.open(&remote.doc)?;
-        let base = settings.shares.get(&link.id).filter(|_| link.editor);
-        let merged = edit(slot, |d| {
-            let ours = d.extract(&link);
-            // Without a common ancestor on this device, the share is the truth.
-            let merged = base.map_or_else(|| theirs.clone(), |base| merge(base, &ours, &theirs).data);
-            // The group or host exists, so it keeps its place.
-            d.apply_share(&link, &ours, &merged, "");
-            if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
-                saved.editor = link.editor;
-            }
-            merged
-        })?;
-        if link.editor && merged != theirs {
-            let body = json!({ "base": remote.revision, "doc": link.seal(&merged)? });
-            // Someone saved first: keep the old ancestor and merge next time.
-            if client.call("PUT", &url, Some(body))?.is_none() {
-                continue;
-            }
-        }
-        settings.shares.insert(link.id.clone(), merged);
     }
     save(lock(slot).as_ref().ok_or(Error::Locked)?, path, settings)?;
-    Ok(data(slot)? != before)
+    outcome.changed = data(slot)? != before;
+    Ok(outcome)
+}
+
+/// Brings one share up to date, accepting it if it is new.
+fn update(
+    slot: &Slot,
+    client: &Client,
+    settings: &mut Settings,
+    identity: &Identity,
+    me: &str,
+    entry: &Summary,
+) -> Result<(), Error> {
+    let known = data(slot)?.shares.iter().find(|l| l.id == entry.id).cloned();
+    let url = format!("/v1/shares/{}", entry.id);
+    let Some(mut link) = known else {
+        // Our own share that this vault no longer mentions is left alone.
+        if entry.mine {
+            return Ok(());
+        }
+        let remote: Document = parse(client.call("GET", &url, None)?)?;
+        let arrived = Link::received(
+            identity,
+            entry.id.clone(),
+            &entry.sealed_key,
+            entry.owner.clone(),
+            entry.editor,
+            &remote.doc,
+        )?;
+        let Some((link, contents)) = arrived else {
+            return Ok(());
+        };
+        let accepted = edit(slot, |d| {
+            if d.claims_ours(&contents) {
+                return None;
+            }
+            let project = received_project(d);
+            let accepted = d.apply_share(&link, &Data::default(), &contents, &project);
+            d.shares.push(link);
+            Some(accepted)
+        })?;
+        let Some(accepted) = accepted else {
+            return Err(Error::Server(
+                "not accepted, as it includes items already in your vault".into(),
+            ));
+        };
+        settings.shares.insert(entry.id.clone(), accepted);
+        return Ok(());
+    };
+
+    link.editor = entry.editor;
+    if !data(slot)?.has_root(&link) {
+        // The owner deleted what was shared, or a member deleted their copy.
+        let target = if link.mine { url.clone() } else { format!("{url}/members/{me}") };
+        client.call("DELETE", &target, None)?;
+        edit(slot, |d| drop_link(d, &link.id, settings.shares.get(&link.id)))?;
+        settings.shares.remove(&link.id);
+        return Ok(());
+    }
+
+    let remote: Document = parse(client.call("GET", &url, None)?)?;
+    let theirs = link.open(&remote.doc)?;
+    let base = settings.shares.get(&link.id).filter(|_| link.editor);
+    let (merged, agreed) = edit(slot, |d| {
+        let ours = d.extract(&link);
+        // Without a common ancestor on this device, the share is the truth.
+        let merged = base.map_or_else(|| theirs.clone(), |base| merge(base, &ours, &theirs).data);
+        // The group or host exists, so it keeps its place.
+        let agreed = d.apply_share(&link, &ours, &merged, "");
+        if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
+            saved.editor = link.editor;
+        }
+        (merged, agreed)
+    })?;
+    if link.editor && merged != theirs {
+        let body = json!({ "base": remote.revision, "doc": link.seal(&merged)? });
+        // Someone saved first: keep the old ancestor and merge next time.
+        if client.call("PUT", &url, Some(body))?.is_none() {
+            return Ok(());
+        }
+    }
+    // Not `merged`: what was turned away must not count as ever having been ours.
+    settings.shares.insert(link.id.clone(), agreed);
+    Ok(())
 }
 
 /// Settings and a client for an account that can share.
@@ -295,7 +340,7 @@ pub fn leave(slot: &Slot, path: &Path, share: &str) -> Result<(), Error> {
         format!("/v1/shares/{share}/members/{me}")
     };
     client.call("DELETE", &url, None)?;
-    edit(slot, |d| drop_link(d, share))?;
+    edit(slot, |d| drop_link(d, share, settings.shares.get(share)))?;
     settings.shares.remove(share);
     save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
     crate::sync(slot, path)?;
