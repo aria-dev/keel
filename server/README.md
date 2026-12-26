@@ -72,6 +72,7 @@ With it on:
 
 - Other accounts get 422 from every sharing route, including shares they already belong to.
   The app skips sharing when syncing, and keeps its local copies.
+- An unverified account's edits to shares are not uploaded, so other members do not see them.
 - Accounts published before this setting existed are not found, and cannot be added, until their
   app has synced once.
 - Turning it on does not remove anyone from a share. If users could set unverified emails before,

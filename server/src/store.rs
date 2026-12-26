@@ -282,6 +282,10 @@ impl Store {
     /// The version of each live share to go back to is kept even over `cap`,
     /// up to `cap` bytes of such versions.
     pub(crate) fn make_room(&self, owner: &str, replacing: Option<&str>, need: u64, cap: u64) -> io::Result<bool> {
+        // Its history copy may have gone while another share was written.
+        if let Some(id) = replacing {
+            self.keep_version(id)?;
+        }
         let mut kept = need;
         let mut grows = true;
         // (when to go, when written, size, file)
@@ -358,6 +362,25 @@ impl Store {
             }
         }
         Ok(true)
+    }
+
+    /// Puts the document of share `id` among its versions if it is not there,
+    /// so that replacing the document does not lose it.
+    fn keep_version(&self, id: &str) -> io::Result<()> {
+        let Some(revision) = self.document_revision(id)? else {
+            return Ok(());
+        };
+        let document = self.share_dir(id).join("doc.json");
+        let history = self.share_dir(id).join("history");
+        private_dir(&history)?;
+        let version = history.join(format!("{revision}.json"));
+        // A link takes no space, and documents are replaced, never changed.
+        match fs::hard_link(&document, &version) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            // Not every file system has links.
+            Err(_) => replace(&version, &fs::read(document)?),
+        }
     }
 
     fn share_dir(&self, id: &str) -> PathBuf {
@@ -653,6 +676,24 @@ mod tests {
         // But they may not take more than the cap between them: the older goes.
         assert_eq!(history(&dir, "one"), [0u64; 0]);
         assert_eq!(history(&dir, "two"), [2]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_document_whose_version_was_removed_is_kept_when_replaced() {
+        let (dir, store) = scratch("unchanged");
+        add(&store, "still", "me", 1000);
+        add(&store, "busy", "me", 1000);
+        change(&store, "busy", 3, 1000);
+
+        // Writing the other share takes the only version of this one.
+        assert!(store.make_room("me", Some("busy"), 2000, 3500).unwrap());
+        assert_eq!(history(&dir, "still"), [0u64; 0]);
+        assert!(store.make_room("me", Some("still"), 2000, 3500).unwrap());
+        change(&store, "still", 2, 10);
+        let old = dir.join("shares/still/history/1.json");
+        let old: Document = read_json(&old).unwrap().expect("the old content is gone");
+        assert_eq!(old.doc, "x".repeat(1000));
         fs::remove_dir_all(dir).unwrap();
     }
 
