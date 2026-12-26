@@ -11,7 +11,7 @@ A personal SSH client with an encrypted vault. Rust core, Tauri 2 shells, Svelte
 | `crates/tosh-app` | Commands shared by every platform |
 | `ui` | Screens shared by every platform |
 | `apps/{macos,windows,android,ios}` | Per-platform shell, config and packaging |
-| `server` | Sync server (not built yet) |
+| `server` | Sync server, its build and deploy scripts |
 
 ## Build
 
@@ -46,16 +46,28 @@ Set either on a host or a group.
 - **tmux** attaches to a session named `tosh` on the host, so work survives a disconnect. Tabs to the same host share it. The host needs `tmux`.
 - **Mosh** survives sleep and network changes. It needs `brew install mosh` here, `mosh-server` on the host and UDP ports 60000-61000 open (open already over Tailscale). Mosh keeps no scrollback.
 
+## Sync
+
+Devices share one vault through your own server, reached over Tailscale. It syncs on unlock,
+after each change and every minute. See [server/README.md](server/README.md).
+
 ## Snippets
 
 Save commands under Snippets. In a session, the Snippets button lists them: Paste types the command, Run also presses Enter.
 
 ## Shortcuts
 
+macOS also lists these and other actions in the menu bar.
+
 | | macOS | Windows |
 |---|---|---|
 | Close tab | ⌘W | Ctrl+Shift+W |
 | Collapse sidebar | ⌘B | Ctrl+Shift+B |
+| New host / group | ⌘N / ⇧⌘N | |
+| Hosts, Keys, Snippets, Sync | ⌘1 to ⌘4 | |
+| Previous / next tab | ⇧⌘[ / ⇧⌘] | |
+| Snippet panel | ⇧⌘S | |
+| Lock | ⌘L | |
 | Copy / paste in terminal | ⌘C / ⌘V | Ctrl+C with a selection, or Ctrl+Shift+C / Ctrl+V |
 
 ## Security
@@ -67,4 +79,4 @@ Save commands under Snippets. In a session, the Snippets button lists them: Past
 
 ## Not yet done
 
-Sync, SFTP, port forwarding, keyboard-interactive (OTP) login, SSH certificates, mosh and tmux outside macOS.
+SFTP, port forwarding, keyboard-interactive (OTP) login, SSH certificates, mosh and tmux outside macOS.

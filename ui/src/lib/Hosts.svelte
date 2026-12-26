@@ -55,7 +55,7 @@
   }
   const count = (id) => tree.hosts.filter((h) => h.folder_id === id).length;
 
-  async function newGroup() {
+  export async function newGroup() {
     const name = await ask('New group');
     if (name) await api.saveFolder({ id: null, project_id: projectId, parent_id: folderId, name }).then(onchanged);
   }
@@ -72,7 +72,7 @@
     await onchanged();
   }
 
-  async function importConfig() {
+  export async function importConfig() {
     try {
       const added = await api.importSshConfig(projectId);
       await onchanged();

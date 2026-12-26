@@ -1,0 +1,174 @@
+//! Sync commands. Tokens are stored encrypted and never sent to the UI.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::State;
+use tosh_sync::{Activity, Credential, Error, Outcome, Session, Status};
+
+use crate::AppState;
+use crate::vault::text;
+
+type Reply<T> = Result<T, String>;
+
+/// How long to wait for the user to finish in the browser.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+type Pending = Mutex<Option<Session>>;
+
+fn pending(slot: &Pending) -> MutexGuard<'_, Option<Session>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A typed token wins; otherwise the account signed in through the browser.
+fn credential<'a>(token: &'a str, session: &'a mut Option<Session>) -> Result<Credential<'a>, Error> {
+    if !token.trim().is_empty() {
+        return Ok(Credential::Token(token));
+    }
+    session
+        .as_mut()
+        .map(Credential::Account)
+        .ok_or_else(|| Error::Server("sign in or enter a token first".into()))
+}
+
+/// Opens the provider's sign-in page and waits. If this device already syncs
+/// with an account, it renews that sign-in. Returns the account's name.
+#[tauri::command]
+pub(crate) async fn sync_sign_in(state: State<'_, AppState>, server: String) -> Reply<String> {
+    let cancelled = Arc::clone(&state.sign_in_cancelled);
+    cancelled.store(false, Ordering::Relaxed);
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        let login = tosh_sync::begin_sign_in(&server)?;
+        webbrowser::open(login.url()).map_err(|e| Error::Server(format!("cannot open the browser: {e}")))?;
+        login.finish(SIGN_IN_TIMEOUT, &cancelled)
+    })
+    .await
+    .map_err(text)?
+    .map_err(text)?;
+    let name = session.name.clone();
+
+    let status = {
+        let _turn = state.syncing.lock().await;
+        tosh_sync::status(&state.vault, &state.sync_path)
+    };
+    match status {
+        Ok(Some(status)) if status.account.is_some() => {
+            let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+            exclusive(&state, move || tosh_sync::sign_in_again(&vault, &path, session))
+                .await?
+                .map_err(text)?;
+        }
+        _ => *pending(&state.signed_in) = Some(session),
+    }
+    Ok(name)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_sign_in_cancel(state: State<'_, AppState>) -> Reply<()> {
+    state.sign_in_cancelled.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum Joined {
+    Ok { outcome: Outcome },
+    NeedsPassword,
+}
+
+/// Network and password hashing run off the async threads, one sync at a time.
+async fn exclusive<T: Send + 'static>(
+    state: &AppState,
+    run: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Reply<Result<T, Error>> {
+    let _turn = state.syncing.lock().await;
+    tauri::async_runtime::spawn_blocking(run).await.map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_status(state: State<'_, AppState>) -> Reply<Option<Status>> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    tosh_sync::status(&vault, &path).map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_connect(
+    state: State<'_, AppState>,
+    server: String,
+    token: String,
+    password: Option<String>,
+    record_activity: bool,
+) -> Reply<Joined> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    let signed_in = Arc::clone(&state.signed_in);
+    let result = exclusive(&state, move || {
+        let mut session = pending(&signed_in);
+        let credential = credential(&token, &mut session)?;
+        let outcome = tosh_sync::connect(&vault, &path, &server, credential, password.as_deref(), record_activity)?;
+        *session = None;
+        Ok(outcome)
+    })
+    .await?;
+    match result {
+        Ok(outcome) => Ok(Joined::Ok { outcome }),
+        Err(Error::NeedsPassword) => Ok(Joined::NeedsPassword),
+        Err(error) => Err(text(error)),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn sync_now(state: State<'_, AppState>) -> Reply<Outcome> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::sync(&vault, &path))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_disconnect(state: State<'_, AppState>) -> Reply<()> {
+    let _turn = state.syncing.lock().await;
+    tosh_sync::disconnect(&state.sync_path).map_err(text)
+}
+
+/// Creates this device's vault from the one on the server.
+#[tauri::command]
+pub(crate) async fn sync_restore(
+    state: State<'_, AppState>,
+    server: String,
+    token: String,
+    password: String,
+) -> Reply<()> {
+    let (vault_path, path) = (state.vault_path.clone(), state.sync_path.clone());
+    let signed_in = Arc::clone(&state.signed_in);
+    let vault = exclusive(&state, move || {
+        let mut session = pending(&signed_in);
+        let credential = credential(&token, &mut session)?;
+        let vault = tosh_sync::restore(&vault_path, &path, &server, credential, &password)?;
+        *session = None;
+        Ok(vault)
+    })
+    .await?
+    .map_err(text)?;
+    *crate::vault::slot(&state) = Some(vault);
+    Ok(())
+}
+
+/// Best effort, in the background: a slow or absent server never delays a session.
+pub(crate) fn record(state: &AppState, host: String, address: String, username: String) {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    let syncing = Arc::clone(&state.syncing);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _turn = syncing.blocking_lock();
+        let activity = Activity {
+            at: 0,
+            host,
+            address,
+            username,
+            device: std::env::consts::OS.into(),
+        };
+        // Deliberately ignored: losing a log entry must not disturb the user.
+        let _ = tosh_sync::record(&vault, &path, activity);
+    });
+}

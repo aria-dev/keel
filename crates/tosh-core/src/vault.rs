@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key, Sealed};
-use crate::{Data, Error, Result};
+use crate::{Data, Error, Result, SCHEMA};
 
 const VERSION: u32 = 1;
 const MIN_PASSWORD: usize = 10;
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Header {
+/// The unencrypted part of a vault: the data key, locked two ways.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Header {
     version: u32,
     salt: String,
     password_slot: Sealed,
@@ -28,6 +29,13 @@ struct File {
     #[serde(flatten)]
     header: Header,
     body: Sealed,
+}
+
+/// A copy of a vault held elsewhere, decrypted.
+pub struct Remote {
+    pub header: Header,
+    pub data: Data,
+    key: Key,
 }
 
 pub struct Vault {
@@ -100,6 +108,80 @@ impl Vault {
         Ok(out)
     }
 
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// The vault exactly as stored: safe to hand to a server, which cannot read it.
+    pub fn export(&self) -> Result<String> {
+        self.encode(&self.data)
+    }
+
+    /// Opens another copy that uses this vault's data key.
+    pub fn read_copy(&self, text: &str) -> Result<Remote> {
+        remote(parse(text.as_bytes())?, self.key.clone())
+    }
+
+    /// Opens a copy with its master password, when it may have a different key.
+    pub fn read_copy_with_password(text: &str, password: &str) -> Result<Remote> {
+        let file = parse(text.as_bytes())?;
+        let salt = crypto::decode(&file.header.salt)?;
+        let key = unwrap_key(&crypto::derive(password, &salt)?, &file.header.password_slot)?;
+        remote(file, key)
+    }
+
+    /// Creates the local vault from a copy held elsewhere.
+    pub fn restore(path: &Path, text: &str, password: &str) -> Result<Self> {
+        if path.exists() {
+            return Err(Error::AlreadyExists);
+        }
+        let copy = Self::read_copy_with_password(text, password)?;
+        let vault = Self {
+            path: path.into(),
+            header: copy.header,
+            key: copy.key,
+            data: copy.data,
+        };
+        vault.write(&vault.data)?;
+        Ok(vault)
+    }
+
+    /// Takes on the key and master password of another copy, with new contents.
+    pub fn adopt(&mut self, copy: &Remote, data: Data) -> Result<()> {
+        data.validate()?;
+        let next = Self {
+            path: self.path.clone(),
+            header: copy.header.clone(),
+            key: copy.key.clone(),
+            data,
+        };
+        next.write(&next.data)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Saves contents and header that came out of a merge.
+    pub fn replace(&mut self, header: Header, data: Data) -> Result<()> {
+        data.validate()?;
+        let previous = std::mem::replace(&mut self.header, header);
+        if let Err(error) = self.write(&data) {
+            self.header = previous;
+            return Err(error);
+        }
+        self.data = data;
+        Ok(())
+    }
+
+    /// Encrypts other local state, such as the sync settings, with the data key.
+    pub fn seal_local(&self, plain: &[u8]) -> Result<String> {
+        serde_json::to_string(&crypto::seal(&self.key, plain)?).map_err(|_| Error::Corrupt)
+    }
+
+    pub fn open_local(&self, text: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let sealed: Sealed = serde_json::from_str(text).map_err(|_| Error::Corrupt)?;
+        crypto::open(&self.key, &sealed)
+    }
+
     fn load(path: &Path, file: File, key: Key) -> Result<Self> {
         let plain = crypto::open(&key, &file.body).map_err(|_| Error::Corrupt)?;
         let mut data: Data = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt)?;
@@ -112,30 +194,38 @@ impl Vault {
         })
     }
 
-    fn write(&self, data: &Data) -> Result<()> {
+    fn encode(&self, data: &Data) -> Result<String> {
         let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| Error::Corrupt)?);
         let file = File {
             header: self.header.clone(),
             body: crypto::seal(&self.key, &plain)?,
         };
-        let bytes = serde_json::to_vec(&file).map_err(|_| Error::Corrupt)?;
-
-        // Write beside the target and rename, so a crash cannot truncate the vault.
-        let tmp = self.path.with_extension("tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut handle = options.open(&tmp)?;
-        handle.write_all(&bytes)?;
-        handle.sync_all()?;
-        drop(handle);
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        serde_json::to_string(&file).map_err(|_| Error::Corrupt)
     }
+
+    fn write(&self, data: &Data) -> Result<()> {
+        let bytes = self.encode(data)?;
+        write_private(&self.path, bytes.as_bytes())
+    }
+}
+
+/// Replaces a file that only its owner may read.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Write beside the target and rename, so a crash cannot truncate the vault.
+    let tmp = path.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut handle = options.open(&tmp)?;
+    handle.write_all(bytes)?;
+    handle.sync_all()?;
+    drop(handle);
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn check_password(password: &str) -> Result<()> {
@@ -146,11 +236,30 @@ fn check_password(password: &str) -> Result<()> {
 }
 
 fn read(path: &Path) -> Result<File> {
-    let file: File = serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::Corrupt)?;
+    parse(&fs::read(path)?)
+}
+
+fn parse(bytes: &[u8]) -> Result<File> {
+    let file: File = serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)?;
     if file.header.version != VERSION {
         return Err(Error::Corrupt);
     }
     Ok(file)
+}
+
+fn remote(file: File, key: Key) -> Result<Remote> {
+    let plain = crypto::open(&key, &file.body)?;
+    let mut data: Data = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt)?;
+    // Merging a newer format would silently drop what this build cannot read.
+    if data.schema > SCHEMA {
+        return Err(Error::Corrupt);
+    }
+    data.migrate();
+    Ok(Remote {
+        header: file.header,
+        data,
+        key,
+    })
 }
 
 fn unwrap_key(wrapping: &Key, slot: &Sealed) -> Result<Key> {

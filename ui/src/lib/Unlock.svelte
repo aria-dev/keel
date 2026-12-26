@@ -1,5 +1,6 @@
 <script>
   import { api } from './api.js';
+  import SignIn from './SignIn.svelte';
 
   let { status, onunlocked } = $props();
 
@@ -10,8 +11,13 @@
   let newRecoveryKey = $state('');
   let error = $state('');
   let busy = $state(false);
+  // A new device can take its vault from a sync server instead of creating one.
+  let restoring = $state(false);
+  let server = $state('');
+  let token = $state('');
+  let account = $state('');
 
-  const creating = $derived(status === 'missing');
+  const creating = $derived(status === 'missing' && !restoring);
   const choosing = $derived(creating || recovering);
 
   async function submit(event) {
@@ -21,11 +27,14 @@
     busy = true;
     try {
       if (creating) newRecoveryKey = await api.create(password);
-      else {
+      else if (restoring) {
+        await api.syncRestore(server, token, password);
+        onunlocked();
+      } else {
         await (recovering ? api.recover(recovery, password) : api.unlock(password));
         onunlocked();
       }
-      password = repeat = recovery = '';
+      password = repeat = recovery = token = account = '';
     } catch (e) {
       error = String(e);
     } finally {
@@ -43,9 +52,12 @@
       <p class="key mono">{newRecoveryKey}</p>
       <button class="primary" onclick={onunlocked}>I have saved it</button>
     {:else}
-      <h1>{creating ? 'Welcome to Tosh' : recovering ? 'Reset your password' : 'Tosh is locked'}</h1>
+      <h1>{creating ? 'Welcome to Tosh' : restoring ? 'Get your vault' : recovering ? 'Reset your password' : 'Tosh is locked'}</h1>
       {#if creating}<p class="muted">Choose a master password. It encrypts everything Tosh stores.</p>{/if}
       <form onsubmit={submit}>
+        {#if restoring}
+          <SignIn bind:server bind:token bind:account bind:error />
+        {/if}
         {#if recovering}
           <label>Recovery key <input bind:value={recovery} required spellcheck="false" autocomplete="off" /></label>
         {/if}
@@ -56,8 +68,12 @@
           <label>Repeat password <input type="password" bind:value={repeat} required /></label>
         {/if}
         {#if error}<p class="error">{error}</p>{/if}
-        <button class="primary" disabled={busy}>{busy ? 'Working…' : creating ? 'Create vault' : 'Unlock'}</button>
-        {#if !creating}
+        <button class="primary" disabled={busy || (restoring && !token && !account)}>{busy ? 'Working…' : creating ? 'Create vault' : restoring ? 'Download and unlock' : 'Unlock'}</button>
+        {#if status === 'missing'}
+          <button type="button" class="ghost" onclick={() => { restoring = !restoring; error = ''; }}>
+            {restoring ? 'Create a new vault instead' : 'I already use Tosh on another device'}
+          </button>
+        {:else}
           <button type="button" class="ghost" onclick={() => { recovering = !recovering; error = ''; }}>
             {recovering ? 'Back to unlock' : 'Forgot password?'}
           </button>

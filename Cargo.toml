@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/macos", "apps/windows"]
-default-members = ["crates/*", "apps/macos", "apps/windows"]
+members = ["crates/*", "server", "apps/macos", "apps/windows"]
+default-members = ["crates/*", "server", "apps/macos", "apps/windows"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ tauri-build = "2"
 tosh-core = { path = "crates/tosh-core" }
 tosh-ssh = { path = "crates/tosh-ssh" }
 tosh-app = { path = "crates/tosh-app" }
+tosh-sync = { path = "crates/tosh-sync" }
 
 [profile.dev.package.argon2]
 opt-level = 3

@@ -5,3 +5,5 @@ ui/dist/
 apps/*/gen/
 dist/
 .claude/
+server/docker/tosh-server
+server/docker/.env

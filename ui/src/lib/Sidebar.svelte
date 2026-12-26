@@ -6,18 +6,20 @@
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
   import Braces from '@lucide/svelte/icons/braces';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Server from '@lucide/svelte/icons/server';
   import Trash from '@lucide/svelte/icons/trash-2';
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
   import { setAutoLock, settings } from './settings.svelte.js';
+  import { sync } from './sync.svelte.js';
 
   let { tree, projectId = $bindable(), collapsed, view, ontoggle, onview, onproject, onchanged, onlock } = $props();
 
   const project = $derived(tree.projects.find((p) => p.id === projectId));
 
-  async function newProject() {
+  export async function newProject() {
     const name = await ask('New project');
     if (!name) return;
     projectId = await api.saveProject(null, name);
@@ -71,6 +73,9 @@
     <button class={['item', { on: view === 'snippets' }]} title="Snippets" onclick={() => onview('snippets')}>
       <Braces size={17} />{#if !collapsed}Snippets{/if}
     </button>
+    <button class={['item', { on: view === 'sync' }]} title={sync.error ? `Sync: ${sync.error}` : 'Sync'} onclick={() => onview('sync')}>
+      <RefreshCw size={17} />{#if !collapsed}Sync{/if}{#if sync.error}<span class="warn">!</span>{/if}
+    </button>
   </nav>
 
   {#if !collapsed}
@@ -102,5 +107,6 @@
   .item.on { background: var(--raised); color: var(--text); }
   .item.on :global(svg) { color: var(--accent); }
   .collapsed .item { justify-content: center; }
+  .warn { color: #f5b83d; font-weight: 700; margin-left: auto; }
   .auto-lock { font-size: 11px; padding: 0 2px 6px; }
 </style>

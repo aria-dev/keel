@@ -2,6 +2,9 @@
   import { listen } from '@tauri-apps/api/event';
   import Braces from '@lucide/svelte/icons/braces';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
+  import Sync from './Sync.svelte';
+  import { startSync, syncSoon } from './sync.svelte.js';
+  import { tick } from 'svelte';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import X from '@lucide/svelte/icons/x';
@@ -31,15 +34,23 @@
   let nextTab = 0;
   let panel = $state(false);
   const terminals = {};
+  let sidebar, hosts, keys, snippets;
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
-  async function reload() {
+  async function refresh() {
     tree = await api.tree();
     if (!tree.projects.some((p) => p.id === projectId)) projectId = tree.projects[0]?.id ?? '';
     if (!tree.folders.some((f) => f.id === folderId)) folderId = null;
   }
-  reload();
+  // Called after every change made here.
+  async function reload() {
+    await refresh();
+    syncSoon();
+  }
+  refresh();
+  // Changes from other devices only need a refresh, not another sync.
+  $effect(() => startSync(refresh, () => !locked));
 
   function toggleSidebar() {
     collapsed = !collapsed;
@@ -61,18 +72,77 @@
     if (inTerminal && !locked) closeTab(view);
   }
 
-  // macOS sends ⌘W from the menu bar.
+  function stepTab(step) {
+    if (!tabs.length) return;
+    const at = tabs.findIndex((t) => t.id === view);
+    // From the vault, "next" starts at the first tab and "previous" at the last.
+    const to = at < 0 ? (step > 0 ? 0 : tabs.length - 1) : (at + step + tabs.length) % tabs.length;
+    view = tabs[to].id;
+  }
+
+  /** Switches to a screen and waits for it, so that its actions can be called. */
+  async function show(name) {
+    view = name;
+    await tick();
+  }
+
+  // The items of the macOS menu bar, by id.
+  const commands = {
+    'new-host': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      editing = { folder_id: folderId };
+    },
+    'new-group': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      await hosts.newGroup();
+    },
+    'new-project': async () => {
+      await show('hosts');
+      await sidebar.newProject();
+    },
+    'new-snippet': async () => {
+      await show('snippets');
+      snippets.edit();
+    },
+    'generate-key': async () => {
+      await show('keys');
+      await keys.generate();
+    },
+    'import-ssh-config': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      await hosts.importConfig();
+    },
+    'close-tab': closeActiveTab,
+    'toggle-sidebar': () => !inTerminal && toggleSidebar(),
+    'toggle-snippets': () => inTerminal && (panel = !panel),
+    'go-hosts': () => show('hosts'),
+    'go-keys': () => show('keys'),
+    'go-snippets': () => show('snippets'),
+    'go-sync': () => show('sync'),
+    'previous-tab': () => stepTab(-1),
+    'next-tab': () => stepTab(1),
+    lock: () => onlock(),
+  };
+
+  function runCommand(id) {
+    if (locked) return;
+    // An open form or question is finished first, so nothing typed in it is lost.
+    if (id !== 'lock' && id !== 'close-tab' && document.querySelector('.backdrop')) return;
+    commands[id]?.();
+  }
+
   $effect(() => {
-    const listening = listen('close-tab', closeActiveTab);
+    const listening = listen('menu', (event) => runCommand(event.payload));
     return () => listening.then((stop) => stop());
   });
 
-  // Elsewhere it is Ctrl+Shift+W, because the shell needs plain Ctrl+W.
+  // macOS has these in the menu bar. Elsewhere they need Shift, because the shell uses plain Ctrl.
   function shortcut(event) {
-    if (locked) return;
-    let action;
-    if (event.ctrlKey && event.shiftKey && event.code === 'KeyW') action = closeActiveTab;
-    else if (event.code === 'KeyB' && (onMac ? event.metaKey : event.ctrlKey && event.shiftKey)) action = toggleSidebar;
+    if (locked || onMac || !event.ctrlKey || !event.shiftKey) return;
+    const action = { KeyW: closeActiveTab, KeyB: toggleSidebar }[event.code];
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -108,6 +178,7 @@
   <div class="layout">
     {#if !inTerminal}
       <Sidebar
+        bind:this={sidebar}
         {tree}
         bind:projectId
         {collapsed}
@@ -121,12 +192,14 @@
     {/if}
 
     <main>
-      {#if view === 'keys'}
-        <Keys keys={tree.keys} onchanged={reload} />
+      {#if view === 'sync'}
+        <Sync onchanged={reload} />
+      {:else if view === 'keys'}
+        <Keys bind:this={keys} keys={tree.keys} onchanged={reload} />
       {:else if view === 'snippets'}
-        <Snippets snippets={tree.snippets} onchanged={reload} />
+        <Snippets bind:this={snippets} snippets={tree.snippets} onchanged={reload} />
       {:else if view === 'hosts'}
-        <Hosts {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
+        <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {/if}
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->

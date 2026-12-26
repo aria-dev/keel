@@ -75,7 +75,7 @@
     importFiles(picker.files).then(() => (picker.value = ''));
   }
 
-  async function generate() {
+  export async function generate() {
     const chosen = await ask('Name for the new Ed25519 key');
     if (chosen) await attempt(() => api.generateKey(chosen));
   }

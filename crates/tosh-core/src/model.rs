@@ -3,11 +3,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, crypto};
 
+/// Version of the vault contents written by this build.
+pub const SCHEMA: u32 = 1;
+
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
     /// Version of the contents, used to upgrade older vaults.
@@ -20,14 +23,14 @@ pub struct Data {
     pub snippets: Vec<Snippet>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
 }
 
 /// A group of hosts inside a project. Folders nest.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
     pub project_id: String,
@@ -46,7 +49,7 @@ pub struct Folder {
     pub tmux: Option<bool>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Host {
     pub id: String,
     pub project_id: String,
@@ -63,7 +66,7 @@ pub struct Host {
     pub tmux: Option<bool>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Auth {
     /// Use the group's choice; with none, the same as `Auto`.
@@ -90,7 +93,7 @@ pub struct Effective {
     pub tmux: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: String,
     pub name: String,
@@ -100,14 +103,14 @@ pub struct SshKey {
 }
 
 /// A saved command, usable in any session.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snippet {
     pub id: String,
     pub name: String,
     pub command: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnownHost {
     pub address: String,
     pub port: u16,
@@ -152,14 +155,14 @@ impl Data {
 
     /// Before groups had defaults, port 22 and automatic sign-in meant "not set".
     pub(crate) fn migrate(&mut self) {
-        if self.schema < 1 {
+        if self.schema < SCHEMA {
             for host in &mut self.hosts {
                 host.port = host.port.filter(|port| *port != 22);
                 if matches!(host.auth, Auth::Auto) {
                     host.auth = Auth::Inherit;
                 }
             }
-            self.schema = 1;
+            self.schema = SCHEMA;
         }
     }
 

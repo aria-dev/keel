@@ -30,4 +30,12 @@ export const api = {
   write: (sessionId, data) => invoke('ssh_write', { sessionId, data }),
   resize: (sessionId, cols, rows) => invoke('ssh_resize', { sessionId, cols, rows }),
   close: (sessionId) => invoke('ssh_close', { sessionId }),
+  syncStatus: () => invoke('sync_status'),
+  syncConnect: (server, token, password, recordActivity) =>
+    invoke('sync_connect', { server, token, password, recordActivity }),
+  syncSignIn: (server) => invoke('sync_sign_in', { server }),
+  syncSignInCancel: () => invoke('sync_sign_in_cancel'),
+  syncNow: () => invoke('sync_now'),
+  syncDisconnect: () => invoke('sync_disconnect'),
+  syncRestore: (server, token, password) => invoke('sync_restore', { server, token, password }),
 };

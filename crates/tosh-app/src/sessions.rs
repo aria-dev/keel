@@ -53,7 +53,7 @@ pub(crate) async fn ssh_connect(
     trust: Option<String>,
     on_event: Channel<TermEvent>,
 ) -> Result<Connected, String> {
-    let (mut target, newly_trusted, port_set) = with_vault(&state, |vault| {
+    let (mut target, newly_trusted, port_set, label) = with_vault(&state, |vault| {
         let data = vault.data();
         let host = data
             .hosts
@@ -93,7 +93,7 @@ pub(crate) async fn ssh_connect(
             mosh: cfg!(target_os = "macos") && settings.mosh,
             tmux: cfg!(target_os = "macos") && settings.tmux,
         };
-        Ok((target, newly_trusted, settings.port.is_some()))
+        Ok((target, newly_trusted, settings.port.is_some(), host.label.clone()))
     })?;
 
     // The fingerprint is remembered under the name the user typed, not the resolved one.
@@ -109,6 +109,7 @@ pub(crate) async fn ssh_connect(
     if target.username.is_empty() {
         return Err("enter a username for this host".into());
     }
+    let username = target.username.clone();
     let result = tosh_ssh::connect(target, cols, rows).await;
 
     // The host key has been verified by the time login succeeds or is refused.
@@ -132,6 +133,7 @@ pub(crate) async fn ssh_connect(
         Err(error) => return Err(text(error)),
     };
 
+    crate::sync::record(&state, label, address, username);
     let session_id = new_id();
     state.sessions.0.lock().await.insert(session_id.clone(), session);
     tauri::async_runtime::spawn(async move {

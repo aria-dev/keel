@@ -4,16 +4,24 @@
 #[cfg(target_os = "macos")]
 mod menu;
 mod sessions;
+mod sync;
 mod vault;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tauri::Manager;
 
 pub(crate) struct AppState {
-    pub vault: vault::VaultSlot,
+    pub vault: Arc<vault::VaultSlot>,
     pub sessions: sessions::Sessions,
     pub vault_path: PathBuf,
+    pub sync_path: PathBuf,
+    /// Held during anything that may replace the sign-in token.
+    pub syncing: Arc<tokio::sync::Mutex<()>>,
+    /// A browser sign-in not yet used to set up sync.
+    pub signed_in: Arc<std::sync::Mutex<Option<tosh_sync::Session>>>,
+    pub sign_in_cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn run(context: tauri::Context) {
@@ -28,6 +36,10 @@ pub fn run(context: tauri::Context) {
                 vault: Default::default(),
                 sessions: Default::default(),
                 vault_path: dir.join("vault.json"),
+                sync_path: dir.join("sync.json"),
+                syncing: Default::default(),
+                signed_in: Default::default(),
+                sign_in_cancelled: Default::default(),
             });
             Ok(())
         })
@@ -57,6 +69,13 @@ pub fn run(context: tauri::Context) {
             sessions::ssh_write,
             sessions::ssh_resize,
             sessions::ssh_close,
+            sync::sync_status,
+            sync::sync_connect,
+            sync::sync_now,
+            sync::sync_disconnect,
+            sync::sync_restore,
+            sync::sync_sign_in,
+            sync::sync_sign_in_cancel,
         ])
         .run(context)
         .expect("failed to start Tosh");

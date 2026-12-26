@@ -15,7 +15,7 @@ pub(crate) fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn slot(state: &AppState) -> MutexGuard<'_, Option<Vault>> {
+pub(crate) fn slot(state: &AppState) -> MutexGuard<'_, Option<Vault>> {
     state.vault.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -58,6 +58,8 @@ pub(crate) fn vault_status(state: State<'_, AppState>) -> Status {
 
 #[tauri::command]
 pub(crate) async fn vault_create(state: State<'_, AppState>, password: String) -> Reply<String> {
+    // Settings left by an earlier vault are unreadable with a new key.
+    tosh_sync::disconnect(&state.sync_path).map_err(text)?;
     let path = state.vault_path.clone();
     let (vault, recovery) = blocking(move || {
         let (mut vault, recovery) = Vault::create(&path, &password)?;

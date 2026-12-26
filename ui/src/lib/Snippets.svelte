@@ -12,7 +12,7 @@
   let editing = $state(null); // { id, name, command }
   let error = $state('');
 
-  const edit = (snippet) => {
+  export const edit = (snippet) => {
     error = '';
     editing = { id: snippet?.id ?? null, name: snippet?.name ?? '', command: snippet?.command ?? '' };
   };

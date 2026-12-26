@@ -9,4 +9,6 @@ serde.workspace = true
 tokio.workspace = true
 tosh-core.workspace = true
 tosh-ssh.workspace = true
+tosh-sync.workspace = true
 data-encoding = "2"
+webbrowser = "1"
