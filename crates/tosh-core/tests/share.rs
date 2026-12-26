@@ -1,4 +1,4 @@
-use tosh_core::{Auth, Data, Folder, Host, Identity, Link, Project, Root, SshKey, fingerprint};
+use tosh_core::{Auth, Data, Folder, Host, Identity, Link, Project, Root, SshKey, Vault, fingerprint, new_id};
 
 fn folder(id: &str, parent: Option<&str>) -> Folder {
     Folder {
@@ -282,4 +282,169 @@ fn shares_may_not_overlap() {
         assert!(data.overlaps_share(kind, id), "{id}");
     }
     assert!(!data.overlaps_share(Root::Host, "private"));
+}
+
+/// A vault holding what was shared with us, beside a group of our own with a password.
+fn member(kind: Root, root: &str) -> (Vault, std::path::PathBuf) {
+    let mut plain = owner().extract(&link(kind, root));
+    plain.hosts.iter_mut().for_each(|h| h.auth = Auth::Inherit);
+    plain.folders.iter_mut().for_each(|f| f.auth = None);
+    plain.keys.clear();
+
+    let mut group = folder("mine", None);
+    group.auth = Some(ours());
+    let mut data = Data {
+        projects: owner().projects,
+        folders: vec![group],
+        ..Default::default()
+    };
+    let theirs = received(kind, root);
+    data.apply_share(&theirs, &Data::default(), &plain, "p");
+    data.shares.push(theirs);
+
+    let path = std::env::temp_dir().join(format!("tosh-share-{}.json", new_id()));
+    let (mut vault, _) = Vault::create(&path, "correct horse").unwrap();
+    vault.replace(vault.header().clone(), data).unwrap();
+    (vault, path)
+}
+
+fn ours() -> Auth {
+    Auth::Password { password: "ours".into() }
+}
+
+fn signs_in(vault: &Vault, id: &str) -> Auth {
+    let data = vault.data();
+    data.effective(data.hosts.iter().find(|h| h.id == id).unwrap()).auth
+}
+
+#[test]
+fn our_group_credentials_are_not_sent_to_a_host_shared_with_us() {
+    for (kind, root, target) in [(Root::Folder, "shared", "b"), (Root::Host, "a", "a")] {
+        let (mut vault, path) = member(kind, root);
+        // The member files what they received under their own group.
+        vault
+            .update(|d| match kind {
+                Root::Folder => d.move_folder(root, Some("mine".into()), None),
+                Root::Host => d.move_host(root, Some("mine".into()), None),
+            })
+            .unwrap();
+        assert!(signs_in(&vault, target) == Auth::Auto);
+        // A host of their own in the same group still inherits.
+        vault
+            .update(|d| {
+                d.upsert_host(host("own", Some("mine")));
+                Ok(())
+            })
+            .unwrap();
+        assert!(signs_in(&vault, "own") == ours());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn what_is_taken_out_of_a_received_group_does_not_pick_up_our_credentials() {
+    type Change = fn(&mut Data);
+    let changes: [Change; 3] = [
+        |d| {
+            d.move_host("a", Some("mine".into()), None).unwrap();
+            d.move_folder("nested", Some("mine".into()), None).unwrap();
+        },
+        |d| {
+            for id in ["a", "b"] {
+                let mut edited = d.hosts.iter().find(|h| h.id == id).unwrap().clone();
+                edited.folder_id = Some("mine".into());
+                d.upsert_host(edited);
+            }
+        },
+        |d| {
+            d.move_folder("shared", Some("mine".into()), None).unwrap();
+            d.delete_folder("shared");
+        },
+    ];
+    for change in changes {
+        let (vault, path) = member(Root::Folder, "shared");
+        let mut changed = vault.data().clone();
+        change(&mut changed);
+        // Made here, and arriving from a device that did not guard against it.
+        for by_sync in [false, true] {
+            let (mut vault, other) = member(Root::Folder, "shared");
+            if by_sync {
+                vault.replace(vault.header().clone(), changed.clone()).unwrap();
+            } else {
+                vault
+                    .update(|d| {
+                        change(d);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert!(signs_in(&vault, "a") == Auth::Auto);
+            assert!(signs_in(&vault, "b") == Auth::Auto);
+            std::fs::remove_file(other).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn moves_that_stay_inside_a_share_and_our_own_items_are_left_as_they_are() {
+    let (mut vault, path) = member(Root::Folder, "shared");
+    vault
+        .update(|d| {
+            d.upsert_host(host("own", Some("mine")));
+            d.move_host("own", None, None)?;
+            d.move_host("b", Some("shared".into()), None)
+        })
+        .unwrap();
+    assert!(vault.data().hosts.iter().all(|h| h.auth == Auth::Inherit));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn what_left_a_received_group_stays_sealed_through_later_changes() {
+    type Change = fn(&mut Data) -> tosh_core::Result<()>;
+    let later: [Change; 2] = [
+        |d| d.move_host("b", Some("mine".into()), None),
+        |d| {
+            d.delete_folder("nested");
+            Ok(())
+        },
+    ];
+    for change in later {
+        let (mut vault, path) = member(Root::Folder, "shared");
+        // The sharer gave the subgroup a sign-in of its own, which leaves with it.
+        vault
+            .update(|d| {
+                d.folders.iter_mut().find(|f| f.id == "nested").unwrap().auth = Some(Auth::Auto);
+                Ok(())
+            })
+            .unwrap();
+        vault.update(|d| d.move_folder("nested", Some("mine".into()), None)).unwrap();
+        vault.update(change).unwrap();
+        assert!(signs_in(&vault, "b") == Auth::Auto);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn moving_between_received_groups_is_only_sealed_when_the_sharer_differs() {
+    for same_sharer in [true, false] {
+        let (mut vault, path) = member(Root::Folder, "shared");
+        let mut data = vault.data().clone();
+        let mut second = received(Root::Folder, "second");
+        second.id = "s2".into();
+        if !same_sharer {
+            second.owner = "someone-else@example.com".into();
+        }
+        data.shares.push(second);
+        data.upsert_folder(folder("second", None));
+        vault.replace(vault.header().clone(), data.clone()).unwrap();
+
+        // As it arrives from the device, or the person, that moved it.
+        data.move_host("a", Some("second".into()), None).unwrap();
+        vault.replace(vault.header().clone(), data).unwrap();
+        let moved = vault.data().hosts.iter().find(|h| h.id == "a").unwrap();
+        assert!(moved.auth == if same_sharer { Auth::Inherit } else { Auth::Auto });
+        std::fs::remove_file(path).unwrap();
+    }
 }

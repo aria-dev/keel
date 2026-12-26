@@ -6,7 +6,7 @@
   import SessionFields from './SessionFields.svelte';
   import { inherited } from './inherit.js';
 
-  let { group, folders, keys, onclose, onsaved } = $props();
+  let { group, folders, keys, shares, onclose, onsaved } = $props();
 
   const initial = untrack(() => $state.snapshot(group));
   let name = $state(initial.name);
@@ -19,7 +19,7 @@
   let keyId = $state(initial.key_id ?? '');
   let error = $state('');
 
-  const parent = $derived(inherited(folders, initial.parent_id));
+  const parent = $derived(inherited(folders, initial.parent_id, shares, initial.id));
 
   async function save() {
     error = '';

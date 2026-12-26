@@ -103,6 +103,7 @@ impl Vault {
         let mut next = self.data.clone();
         let out = change(&mut next)?;
         self.data.check_read_only(&next)?;
+        next.seal_departures(&self.data);
         next.validate()?;
         self.write(&next)?;
         self.data = next;
@@ -148,7 +149,8 @@ impl Vault {
     }
 
     /// Takes on the key and master password of another copy, with new contents.
-    pub fn adopt(&mut self, copy: &Remote, data: Data) -> Result<()> {
+    pub fn adopt(&mut self, copy: &Remote, mut data: Data) -> Result<()> {
+        data.seal_departures(&self.data);
         data.validate()?;
         let next = Self {
             path: self.path.clone(),
@@ -162,7 +164,9 @@ impl Vault {
     }
 
     /// Saves contents and header that came out of a merge.
-    pub fn replace(&mut self, header: Header, data: Data) -> Result<()> {
+    pub fn replace(&mut self, header: Header, mut data: Data) -> Result<()> {
+        // A device without this rule may have made the change being merged in.
+        data.seal_departures(&self.data);
         data.validate()?;
         let previous = std::mem::replace(&mut self.header, header);
         if let Err(error) = self.write(&data) {
@@ -185,7 +189,7 @@ impl Vault {
 
     fn load(path: &Path, file: File, key: Key) -> Result<Self> {
         let plain = crypto::open(&key, &file.body).map_err(|_| Error::Corrupt)?;
-        let mut data: Data = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt)?;
+        let mut data = decode_data(&plain)?;
         data.migrate();
         Ok(Self {
             path: path.into(),
@@ -242,6 +246,9 @@ fn read(path: &Path) -> Result<File> {
 
 fn parse(bytes: &[u8]) -> Result<File> {
     let file: File = serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)?;
+    if file.header.version > VERSION {
+        return Err(Error::Newer);
+    }
     if file.header.version != VERSION {
         return Err(Error::Corrupt);
     }
@@ -250,17 +257,29 @@ fn parse(bytes: &[u8]) -> Result<File> {
 
 fn remote(file: File, key: Key) -> Result<Remote> {
     let plain = crypto::open(&key, &file.body)?;
-    let mut data: Data = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt)?;
-    // Merging a newer format would silently drop what this build cannot read.
-    if data.schema > SCHEMA {
-        return Err(Error::Corrupt);
-    }
+    let mut data = decode_data(&plain)?;
     data.migrate();
     Ok(Remote {
         header: file.header,
         data,
         key,
     })
+}
+
+/// Reads decrypted contents. A newer format is refused, since saving or merging
+/// it would silently drop what this build cannot read.
+pub(crate) fn decode_data(plain: &[u8]) -> Result<Data> {
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        schema: u32,
+    }
+    // Checked first: newer contents may not parse as ours at all.
+    let version: Version = serde_json::from_slice(plain).map_err(|_| Error::Corrupt)?;
+    if version.schema > SCHEMA {
+        return Err(Error::Newer);
+    }
+    serde_json::from_slice(plain).map_err(|_| Error::Corrupt)
 }
 
 fn unwrap_key(wrapping: &Key, slot: &Sealed) -> Result<Key> {
@@ -319,6 +338,23 @@ mod tests {
         Vault::recover(&path, &typed, "battery staple").unwrap();
         assert!(Vault::open(&path, "correct horse").is_err());
         assert_eq!(Vault::open(&path, "battery staple").unwrap().data().hosts.len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_vault_from_a_newer_version_is_refused_and_left_alone() {
+        let path = temp();
+        let (mut vault, recovery) = Vault::create(&path, "correct horse").unwrap();
+        vault.data.schema = SCHEMA + 1;
+        vault.write(&vault.data).unwrap();
+        let stored = fs::read(&path).unwrap();
+        assert!(matches!(Vault::open(&path, "correct horse"), Err(Error::Newer)));
+        assert!(matches!(
+            Vault::recover(&path, &recovery, "battery staple"),
+            Err(Error::Newer)
+        ));
+        assert!(matches!(vault.read_copy(&vault.export().unwrap()), Err(Error::Newer)));
+        assert_eq!(fs::read(&path).unwrap(), stored);
         fs::remove_file(path).unwrap();
     }
 

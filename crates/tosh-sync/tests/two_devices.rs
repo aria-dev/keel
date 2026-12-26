@@ -94,6 +94,13 @@ fn devices_converge_and_the_server_cannot_read_them() {
     *laptop.vault.lock().unwrap() = Some(restored);
     assert_eq!(laptop.snippets(), ["from-mac"]);
 
+    // A restore that cannot finish leaves no vault behind to block the retry.
+    let tablet = Device::new(&dir, "tablet");
+    let unwritable = dir.join("missing").join("sync.json");
+    let restored = tosh_sync::restore(&tablet.vault_path, &unwritable, &url, Credential::Token(&token), "mac password 1");
+    assert!(restored.is_err());
+    assert!(!tablet.vault_path.exists());
+
     // Both change things before either syncs.
     mac.change(|d| d.upsert_snippet(snippet("mac-later")));
     laptop.change(|d| d.upsert_snippet(snippet("laptop-later")));
@@ -154,9 +161,14 @@ fn devices_converge_and_the_server_cannot_read_them() {
         username: "me".into(),
         device: "test".into(),
     };
-    tosh_sync::record(&laptop.vault, &laptop.sync_path, activity()).unwrap();
+    let record = |device: &Device| {
+        if let Some(recorder) = tosh_sync::recorder(&device.vault, &device.sync_path).unwrap() {
+            recorder.record(activity()).unwrap();
+        }
+    };
+    record(&laptop);
     assert!(!data.join("users/me/activity.jsonl").exists(), "off unless turned on");
-    tosh_sync::record(&mac.vault, &mac.sync_path, activity()).unwrap();
+    record(&mac);
     assert!(
         std::fs::read_to_string(data.join("users/me/activity.jsonl"))
             .unwrap()

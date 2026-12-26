@@ -61,7 +61,7 @@ fn target(port: u16, password: &str, fingerprint: Option<String>) -> Target {
         address: "127.0.0.1".into(),
         port,
         username: "me".into(),
-        credential: Credential::Password(password.into()),
+        credential: Credential::Password(password.to_string().into()),
         known_fingerprint: fingerprint,
         tmux: false,
         mosh: false,

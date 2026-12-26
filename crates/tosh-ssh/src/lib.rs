@@ -16,6 +16,7 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::mpsc;
+pub use zeroize::Zeroizing;
 
 /// Attaches to the same tmux session every time, creating it if needed.
 const TMUX: &str = "tmux -u new-session -A -s tosh";
@@ -40,10 +41,10 @@ pub enum Credential {
         identity_files: Vec<PathBuf>,
         use_agent: bool,
     },
-    Password(String),
+    Password(Zeroizing<String>),
     Key {
-        private_key: String,
-        passphrase: Option<String>,
+        private_key: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
     },
 }
 
@@ -242,12 +243,13 @@ async fn authenticate(
     credential: Credential,
 ) -> Result<bool, Error> {
     let result = match credential {
-        Credential::Password(password) => handle.authenticate_password(user, password).await?,
+        Credential::Password(password) => handle.authenticate_password(user, password.as_str()).await?,
         Credential::Key {
             private_key,
             passphrase,
         } => {
-            let key = decode_secret_key(&private_key, passphrase.as_deref()).map_err(|_| Error::BadKey)?;
+            let passphrase = passphrase.as_ref().map(|p| p.as_str());
+            let key = decode_secret_key(&private_key, passphrase).map_err(|_| Error::BadKey)?;
             return with_key(handle, &user, key).await;
         }
         Credential::Auto {
@@ -259,7 +261,7 @@ async fn authenticate(
             }
             for file in identity_files {
                 // Missing and passphrase-protected files are skipped; the agent may hold them.
-                let Ok(text) = std::fs::read_to_string(file) else {
+                let Ok(text) = std::fs::read_to_string(file).map(Zeroizing::new) else {
                     continue;
                 };
                 let Ok(key) = decode_secret_key(&text, None) else {

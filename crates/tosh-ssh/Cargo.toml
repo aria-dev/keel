@@ -8,6 +8,7 @@ russh.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 rand = "0.10"
+zeroize = "1"
 
 [dev-dependencies]
 rand = "0.10"

@@ -240,6 +240,7 @@
     group={editingGroup}
     folders={tree.folders.filter((f) => f.project_id === projectId)}
     keys={tree.keys}
+    shares={tree.shares}
     onclose={() => (editingGroup = null)}
     onsaved={() => { editingGroup = null; reload(); }}
   />
@@ -261,6 +262,7 @@
     {projectId}
     folders={tree.folders.filter((f) => f.project_id === projectId)}
     keys={tree.keys}
+    shares={tree.shares}
     onclose={() => (editing = null)}
     onsaved={() => { editing = null; reload(); }}
   />

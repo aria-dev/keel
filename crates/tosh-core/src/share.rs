@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key, Sealed};
+use crate::vault::decode_data;
 use crate::{Auth, Data, Error, Folder, Host, Result, SshKey, new_id};
 
 /// A person's key pair, kept inside their vault so all their devices have it.
@@ -140,11 +141,7 @@ impl Link {
     pub fn open(&self, text: &str) -> Result<Data> {
         let sealed: Sealed = serde_json::from_str(text).map_err(|_| Error::Corrupt)?;
         let plain = crypto::open(&self.data_key()?, &sealed)?;
-        let contents: Data = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt)?;
-        if contents.schema > crate::SCHEMA {
-            return Err(Error::Corrupt);
-        }
-        Ok(contents)
+        decode_data(&plain)
     }
 }
 

@@ -15,8 +15,10 @@ pub use vault::{Header, Remote, Vault, write_private};
 pub enum Error {
     #[error("wrong password or recovery key")]
     WrongSecret,
-    #[error("the vault file is damaged or from a newer version of Tosh")]
+    #[error("the vault file is damaged")]
     Corrupt,
+    #[error("this was saved by a newer version of Tosh; update the app to open it")]
+    Newer,
     #[error("a vault already exists")]
     AlreadyExists,
     #[error("{0}")]

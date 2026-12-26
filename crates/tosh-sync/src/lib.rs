@@ -215,26 +215,34 @@ pub fn connect(
     let client = credential.client(server)?;
     let remote = client.download()?;
     let mut outcome = Outcome::default();
+    // A vault from elsewhere is opened with its password. That is deliberately
+    // slow, so it happens while ours is not held locked.
+    let other = match &remote.vault {
+        Some(text) => {
+            let ours = lock(slot).as_ref().ok_or(Error::Locked)?.read_copy(text);
+            match ours {
+                Ok(_) => None,
+                Err(tosh_core::Error::WrongSecret) => {
+                    let password = password.ok_or(Error::NeedsPassword)?;
+                    Some(Vault::read_copy_with_password(text, password)?)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        None => None,
+    };
     let settings = {
         let mut guard = lock(slot);
         let vault = guard.as_mut().ok_or(Error::Locked)?;
         let mut base = Data::default();
-        if let Some(text) = &remote.vault {
-            match vault.read_copy(text) {
-                Ok(_) => {}
-                Err(tosh_core::Error::WrongSecret) => {
-                    let password = password.ok_or(Error::NeedsPassword)?;
-                    let copy = Vault::read_copy_with_password(text, password)?;
-                    let mut ours = vault.data().clone();
-                    align_projects(&mut ours, &copy.data);
-                    let merged = merge(&base, &ours, &copy.data);
-                    vault.adopt(&copy, merged.data)?;
-                    outcome.changed = true;
-                    // The server's contents are now part of ours.
-                    base = copy.data;
-                }
-                Err(error) => return Err(error.into()),
-            }
+        if let Some(copy) = other {
+            let mut ours = vault.data().clone();
+            align_projects(&mut ours, &copy.data);
+            let merged = merge(&base, &ours, &copy.data);
+            vault.adopt(&copy, merged.data)?;
+            outcome.changed = true;
+            // The server's contents are now part of ours.
+            base = copy.data;
         }
         let (token, session) = credential.stored();
         let settings = Settings {
@@ -288,7 +296,11 @@ pub fn restore(
         header: vault.header().clone(),
         shares: BTreeMap::new(),
     };
-    save(&vault, path, &settings)?;
+    if let Err(error) = save(&vault, path, &settings) {
+        // Left behind, it would stop the next attempt with "already exists".
+        let _ = std::fs::remove_file(vault_path);
+        return Err(error);
+    }
     Ok(vault)
 }
 
@@ -318,14 +330,25 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
     Ok(outcome)
 }
 
-/// Reports a connection, if the user turned that on. The server can read it.
-pub fn record(slot: &Slot, path: &Path, mut activity: Activity) -> Result<(), Error> {
+/// Where to report connections to, ready signed in.
+pub struct Recorder(Client);
+
+impl Recorder {
+    /// Reports a connection. The server can read it.
+    pub fn record(&self, mut activity: Activity) -> Result<(), Error> {
+        activity.at = now();
+        self.0.record(&activity)
+    }
+}
+
+/// `None` unless the user turned activity recording on. This may refresh the
+/// sign-in, so it needs the same turn as a sync; sending the report does not.
+pub fn recorder(slot: &Slot, path: &Path) -> Result<Option<Recorder>, Error> {
     let mut settings = settings(slot, path)?;
     if !settings.record_activity {
-        return Ok(());
+        return Ok(None);
     }
-    activity.at = now();
-    authorised(slot, path, &mut settings)?.record(&activity)
+    authorised(slot, path, &mut settings).map(|client| Some(Recorder(client)))
 }
 
 /// The vault is not held locked while talking to the server, so the app stays
@@ -366,8 +389,10 @@ fn exchange(slot: &Slot, path: &Path, client: &Client, mut settings: Settings) -
             };
             if data != ours || header != *vault.header() {
                 outcome.changed |= data != ours;
-                vault.replace(header.clone(), data.clone())?;
+                vault.replace(header.clone(), data)?;
             }
+            // As saved, which may differ from what was merged.
+            let data = vault.data().clone();
             let current = theirs.is_some_and(|(h, d)| h == header && d == data);
             let upload = if current { None } else { Some(vault.export()?) };
             (data, header, upload)

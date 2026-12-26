@@ -140,8 +140,11 @@
   // A saved password never reaches the UI, so such a host cannot be copied from here.
   async function duplicate(host) {
     const { id, auth_kind: kind, key_id, label, ...fields } = $state.snapshot(host);
+    // The copy of a host shared with us is our own, but its address is still theirs: no group credentials.
+    const received = tree.shares.some((s) => !s.mine && s.root === id);
+    const auth = kind === 'key' ? { kind, key_id } : { kind: received && kind === 'inherit' ? 'auto' : kind };
     try {
-      await api.saveHost({ ...fields, id: null, label: `${label} copy`, auth: kind === 'key' ? { kind, key_id } : { kind } });
+      await api.saveHost({ ...fields, id: null, label: `${label} copy`, auth });
       await onchanged();
     } catch (e) {
       say(String(e));

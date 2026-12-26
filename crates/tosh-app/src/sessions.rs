@@ -66,7 +66,7 @@ pub(crate) async fn ssh_connect(
                 identity_files: Vec::new(),
                 use_agent: true,
             },
-            Auth::Password { password } => Credential::Password(password),
+            Auth::Password { password } => Credential::Password(password.into()),
             Auth::Key { key_id } => {
                 let key = data
                     .keys
@@ -74,8 +74,8 @@ pub(crate) async fn ssh_connect(
                     .find(|k| k.id == key_id)
                     .ok_or_else(|| Error::Invalid("key not found".into()))?;
                 Credential::Key {
-                    private_key: key.private_key.clone(),
-                    passphrase: key.passphrase.clone(),
+                    private_key: key.private_key.clone().into(),
+                    passphrase: key.passphrase.clone().map(Into::into),
                 }
             }
         };

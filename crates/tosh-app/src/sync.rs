@@ -257,7 +257,11 @@ pub(crate) fn record(state: &AppState, host: String, address: String, username: 
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
     let syncing = Arc::clone(&state.syncing);
     tauri::async_runtime::spawn_blocking(move || {
-        let _turn = syncing.blocking_lock();
+        // Only signing in needs the turn: a slow upload must not hold up sync.
+        let recorder = {
+            let _turn = syncing.blocking_lock();
+            tosh_sync::recorder(&vault, &path)
+        };
         let activity = Activity {
             at: 0,
             host,
@@ -266,6 +270,8 @@ pub(crate) fn record(state: &AppState, host: String, address: String, username: 
             device: std::env::consts::OS.into(),
         };
         // Deliberately ignored: losing a log entry must not disturb the user.
-        let _ = tosh_sync::record(&vault, &path, activity);
+        if let Ok(Some(recorder)) = recorder {
+            let _ = recorder.record(activity);
+        }
     });
 }
