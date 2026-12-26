@@ -62,21 +62,19 @@ pub fn decode(text: &str) -> Result<Vec<u8>> {
 }
 
 pub fn new_recovery_key() -> String {
-    let raw = BASE32_NOPAD.encode(&random::<20>());
+    let raw = Zeroizing::new(BASE32_NOPAD.encode(Zeroizing::new(random::<20>()).as_ref()));
     let groups: Vec<&str> = (0..raw.len()).step_by(4).map(|i| &raw[i..i + 4]).collect();
     groups.join("-")
 }
 
-pub fn normalise_recovery_key(input: &str) -> String {
-    let raw: String = input
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let chars: Vec<char> = raw.chars().collect();
-    chars
-        .chunks(4)
-        .map(|c| c.iter().collect::<String>())
-        .collect::<Vec<_>>()
-        .join("-")
+pub fn normalise_recovery_key(input: &str) -> Zeroizing<String> {
+    // Sized up front, so that growing leaves no copies behind.
+    let mut key = Zeroizing::new(String::with_capacity(input.len() * 2));
+    for (at, c) in input.chars().filter(char::is_ascii_alphanumeric).enumerate() {
+        if at > 0 && at % 4 == 0 {
+            key.push('-');
+        }
+        key.push(c.to_ascii_uppercase());
+    }
+    key
 }

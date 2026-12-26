@@ -12,7 +12,7 @@ use crypto_box::{PublicKey, SecretKey};
 use data_encoding::{BASE64, HEXUPPER};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{self, Key, Sealed};
 use crate::vault::decode_data;
@@ -23,6 +23,20 @@ use crate::{Auth, Data, Error, Folder, Host, Result, SshKey, new_id};
 pub struct Identity {
     secret: String,
 }
+
+impl Zeroize for Identity {
+    fn zeroize(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Identity {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,14 +58,30 @@ pub struct Link {
     key: String,
 }
 
+impl Zeroize for Link {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Link {}
+
 fn bytes32(text: &str) -> Result<[u8; 32]> {
-    crypto::decode(text)?.try_into().map_err(|_| Error::Corrupt)
+    // Often a secret key, so the working copy is wiped.
+    let bytes = Zeroizing::new(crypto::decode(text)?);
+    bytes.as_slice().try_into().map_err(|_| Error::Corrupt)
 }
 
 impl Identity {
     pub fn generate() -> Self {
         Self {
-            secret: BASE64.encode(&crypto::random::<32>()),
+            secret: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
         }
     }
 
@@ -81,7 +111,7 @@ impl Link {
             owner,
             mine: true,
             editor: true,
-            key: BASE64.encode(&crypto::random::<32>()),
+            key: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
         }
     }
 
@@ -95,10 +125,12 @@ impl Link {
         editor: bool,
         doc: &str,
     ) -> Result<Option<(Self, Data)>> {
-        let key = identity
-            .secret_key()?
-            .unseal(&crypto::decode(sealed_key)?)
-            .map_err(|_| Error::WrongSecret)?;
+        let key = Zeroizing::new(
+            identity
+                .secret_key()?
+                .unseal(&crypto::decode(sealed_key)?)
+                .map_err(|_| Error::WrongSecret)?,
+        );
         let mut link = Self {
             id,
             kind: Root::Host,
@@ -516,10 +548,9 @@ fn keys_used(part: &Data, sources: &[&Data]) -> Vec<SshKey> {
     let mut keys: Vec<SshKey> = Vec::new();
     for key in sources.iter().flat_map(|d| &d.keys) {
         if used.contains(key.id.as_str()) && !keys.iter().any(|k| k.id == key.id) {
-            keys.push(SshKey {
-                origin: Vec::new(),
-                ..key.clone()
-            });
+            let mut key = key.clone();
+            key.origin.clear();
+            keys.push(key);
         }
     }
     keys
@@ -535,5 +566,40 @@ fn reorder<T>(items: &mut [T], order: &[T], id: impl Fn(&T) -> &String) {
         if let Some(&next) = places[at..].iter().min_by_key(|&&i| rank(&items[i])) {
             items.swap(place, next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_can_be_wiped_and_are_stored_as_before() {
+        fn check<T: Serialize + Zeroize + ZeroizeOnDrop>(mut item: T, stored: &str, wiped: &str) {
+            assert_eq!(serde_json::to_string(&item).unwrap(), stored);
+            item.zeroize();
+            assert_eq!(serde_json::to_string(&item).unwrap(), wiped);
+        }
+        check(
+            Auth::Password { password: "p".into() },
+            r#"{"kind":"password","password":"p"}"#,
+            r#"{"kind":"password","password":""}"#,
+        );
+        check(
+            SshKey {
+                id: "i".into(),
+                name: "n".into(),
+                private_key: "s".into(),
+                passphrase: Some("p".into()),
+                public_key: "q".into(),
+                origin: Vec::new(),
+            },
+            r#"{"id":"i","name":"n","private_key":"s","passphrase":"p","public_key":"q"}"#,
+            r#"{"id":"i","name":"n","private_key":"","passphrase":null,"public_key":"q"}"#,
+        );
+        check(Identity { secret: "s".into() }, r#"{"secret":"s"}"#, r#"{"secret":""}"#);
+        let mut link = Link::new("i".into(), Root::Host, "r".into(), "o".into());
+        link.zeroize();
+        assert!(link.key.is_empty());
     }
 }

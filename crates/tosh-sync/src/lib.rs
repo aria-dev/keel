@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tosh_core::{Data, Header, Vault, align_projects, merge, write_private};
+use zeroize::{Zeroize, Zeroizing};
 
 use client::Client;
 pub use client::{Activity, check_url};
@@ -60,6 +61,13 @@ struct Settings {
     shares: BTreeMap<String, Data>,
 }
 
+/// The sign-in and the vault contents wipe themselves.
+impl Drop for Settings {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 #[derive(Serialize)]
 pub struct Status {
     pub server: String,
@@ -104,6 +112,7 @@ fn load(vault: &Vault, path: &Path) -> Result<Settings, Error> {
 
 fn save(vault: &Vault, path: &Path, settings: &Settings) -> Result<(), Error> {
     let plain = serde_json::to_vec(settings).map_err(|_| Error::Vault(tosh_core::Error::Corrupt))?;
+    let plain = Zeroizing::new(plain);
     write_private(path, vault.seal_local(&plain)?.as_bytes())?;
     Ok(())
 }
@@ -115,8 +124,8 @@ fn settings(slot: &Slot, path: &Path) -> Result<Settings, Error> {
 pub fn status(slot: &Slot, path: &Path) -> Result<Option<Status>, Error> {
     match settings(slot, path) {
         Ok(s) => Ok(Some(Status {
-            server: s.server,
-            account: s.session.map(|s| s.name),
+            server: s.server.clone(),
+            account: s.session.as_ref().map(|s| s.name.clone()),
             record_activity: s.record_activity,
             last_sync: s.last_sync,
         })),

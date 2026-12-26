@@ -9,6 +9,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tosh-core.workspace = true
 data-encoding = "2"
+zeroize = "1"
 getrandom = "0.3"
 sha2 = "0.10"
 # ring, like the SSH side: ureq's default would pull in aws-lc.

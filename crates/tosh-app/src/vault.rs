@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tosh_core::{Auth, Data, Error, Folder, Host, Project, Snippet, SshKey, Vault, new_id};
+use tosh_ssh::Zeroizing;
 
 use crate::AppState;
 
@@ -58,6 +59,7 @@ pub(crate) fn vault_status(state: State<'_, AppState>) -> Status {
 
 #[tauri::command]
 pub(crate) async fn vault_create(state: State<'_, AppState>, password: String) -> Reply<String> {
+    let password = Zeroizing::new(password);
     // Settings left by an earlier vault are unreadable with a new key.
     tosh_sync::disconnect(&state.sync_path).map_err(text)?;
     let path = state.vault_path.clone();
@@ -79,6 +81,7 @@ pub(crate) async fn vault_create(state: State<'_, AppState>, password: String) -
 
 #[tauri::command]
 pub(crate) async fn vault_unlock(state: State<'_, AppState>, password: String) -> Reply<()> {
+    let password = Zeroizing::new(password);
     let path = state.vault_path.clone();
     let vault = blocking(move || Vault::open(&path, &password)).await?;
     *slot(&state) = Some(vault);
@@ -87,6 +90,7 @@ pub(crate) async fn vault_unlock(state: State<'_, AppState>, password: String) -
 
 #[tauri::command]
 pub(crate) async fn vault_recover(state: State<'_, AppState>, recovery: String, password: String) -> Reply<()> {
+    let (recovery, password) = (Zeroizing::new(recovery), Zeroizing::new(password));
     let path = state.vault_path.clone();
     let vault = blocking(move || Vault::recover(&path, &recovery, &password)).await?;
     *slot(&state) = Some(vault);
@@ -387,14 +391,11 @@ impl AuthInput {
             AuthInput::Auto => Auth::Auto,
             AuthInput::Key { key_id } => Auth::Key { key_id },
             AuthInput::Password { password } => {
-                let saved = match previous {
-                    Some(Auth::Password { password }) => Some(password),
-                    _ => None,
+                let password = match (password.filter(|p| !p.is_empty()), &previous) {
+                    (Some(password), _) => password,
+                    (None, Some(Auth::Password { password })) => password.clone(),
+                    _ => return Err(Error::Invalid("enter a password".into())),
                 };
-                let password = password
-                    .filter(|p| !p.is_empty())
-                    .or(saved)
-                    .ok_or_else(|| Error::Invalid("enter a password".into()))?;
                 Auth::Password { password }
             }
         })
@@ -476,24 +477,25 @@ fn add_key(
     passphrase: Option<String>,
     public_key: String,
 ) -> Reply<()> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
+    // Built first, so that the secrets are wiped however this ends.
+    let key = SshKey {
+        id: new_id(),
+        name: name.trim().to_string(),
+        private_key,
+        passphrase,
+        public_key,
+        origin: Vec::new(),
+    };
+    if key.name.is_empty() {
         return Err("key name is required".into());
     }
     update(state, |data| {
         // Compare the key itself; the trailing comment may differ.
         let body = |key: &str| key.split_whitespace().nth(1).map(String::from);
-        if let Some(saved) = data.keys.iter().find(|k| body(&k.public_key) == body(&public_key)) {
+        if let Some(saved) = data.keys.iter().find(|k| body(&k.public_key) == body(&key.public_key)) {
             return Err(Error::Invalid(format!("already saved as \"{}\"", saved.name)));
         }
-        data.keys.push(SshKey {
-            id: new_id(),
-            name,
-            private_key,
-            passphrase,
-            public_key,
-            origin: Vec::new(),
-        });
+        data.keys.push(key);
         Ok(())
     })
 }
@@ -511,15 +513,21 @@ pub(crate) async fn import_key(
     private_key: String,
     passphrase: Option<String>,
 ) -> Reply<()> {
-    let passphrase = passphrase.filter(|p| !p.is_empty());
+    let private_key = Zeroizing::new(private_key);
+    let passphrase = passphrase.filter(|p| !p.is_empty()).map(Zeroizing::new);
     let (private_key, passphrase, public_key) = tauri::async_runtime::spawn_blocking(move || {
-        let private_key = format!("{}\n", private_key.trim().replace("\r\n", "\n"));
-        tosh_ssh::public_key_of(&private_key, passphrase.as_deref()).map(|public| (private_key, passphrase, public))
+        let unix = Zeroizing::new(private_key.trim().replace("\r\n", "\n"));
+        let private_key = Zeroizing::new(format!("{}\n", unix.as_str()));
+        let secret = passphrase.as_ref().map(|p| p.as_str());
+        tosh_ssh::public_key_of(&private_key, secret).map(|public| (private_key, passphrase, public))
     })
     .await
     .map_err(text)?
     .map_err(text)?;
-    add_key(&state, &name, private_key, passphrase, public_key)
+    // The vault takes over, and wipes these itself.
+    let passphrase = passphrase.map(|mut p| std::mem::take(&mut *p));
+    let mut private_key = private_key;
+    add_key(&state, &name, std::mem::take(&mut *private_key), passphrase, public_key)
 }
 
 #[tauri::command]

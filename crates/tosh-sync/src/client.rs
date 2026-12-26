@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 use ureq::http::Uri;
 use ureq::tls::{TlsConfig, TlsProvider};
+use zeroize::Zeroizing;
 
 use crate::Error;
 
@@ -30,7 +31,7 @@ pub struct Activity {
 
 pub(crate) struct Client {
     base: String,
-    authorization: String,
+    authorization: Zeroizing<String>,
     agent: Agent,
 }
 
@@ -128,7 +129,7 @@ impl Client {
     pub fn new(url: &str, token: &str) -> Result<Self, Error> {
         Ok(Self {
             base: check_url(url)?,
-            authorization: format!("Bearer {}", token.trim()),
+            authorization: Zeroizing::new(format!("Bearer {}", token.trim())),
             agent: agent(),
         })
     }
@@ -152,7 +153,7 @@ impl Client {
         let response = self
             .agent
             .get(format!("{}/v1/vault", self.base))
-            .header("Authorization", &self.authorization)
+            .header("Authorization", self.authorization.as_str())
             .call();
         let text = read(response)?.ok_or_else(unexpected)?;
         serde_json::from_str(&text).map_err(|_| unexpected())
@@ -168,7 +169,7 @@ impl Client {
         let response = self
             .agent
             .put(format!("{}/v1/vault", self.base))
-            .header("Authorization", &self.authorization)
+            .header("Authorization", self.authorization.as_str())
             .header("Content-Type", "application/json")
             .send(body);
         match read(response)? {
@@ -184,7 +185,7 @@ impl Client {
         let response = self
             .agent
             .post(format!("{}/v1/activity", self.base))
-            .header("Authorization", &self.authorization)
+            .header("Authorization", self.authorization.as_str())
             .header("Content-Type", "application/json")
             .send(body);
         read(response).map(|_| ())

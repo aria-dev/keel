@@ -9,6 +9,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use russh::ChannelMsg;
 use russh::client::Handle;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use crate::{Error, Event, Input, Session, Verifier};
 
@@ -28,13 +29,13 @@ fn client_path() -> Result<PathBuf, Error> {
 }
 
 /// Reads the port and session key that `mosh-server` prints.
-fn parse_connect(output: &str) -> Option<(u16, String)> {
+fn parse_connect(output: &str) -> Option<(u16, Zeroizing<String>)> {
     let line = output.lines().find_map(|l| l.trim().strip_prefix("MOSH CONNECT "))?;
     let (port, key) = line.split_once(' ')?;
-    Some((port.parse().ok()?, key.trim().to_string()))
+    Some((port.parse().ok()?, Zeroizing::new(key.trim().to_string())))
 }
 
-async fn start_server(handle: &mut Handle<Verifier>, command: Option<&str>) -> Result<(u16, String), Error> {
+async fn start_server(handle: &mut Handle<Verifier>, command: Option<&str>) -> Result<(u16, Zeroizing<String>), Error> {
     let mut remote = String::from("mosh-server new -s -c 256 -l LANG=C.UTF-8");
     if let Some(command) = command {
         remote.push_str(" -- ");
@@ -42,7 +43,8 @@ async fn start_server(handle: &mut Handle<Verifier>, command: Option<&str>) -> R
     }
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, remote).await?;
-    let mut output = Vec::new();
+    // Holds the session key.
+    let mut output = Zeroizing::new(Vec::new());
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => output.extend_from_slice(&data),
@@ -84,7 +86,7 @@ pub(crate) async fn open(
 
     let mut builder = CommandBuilder::new(client);
     builder.args([ip.to_string(), port.to_string()]);
-    builder.env("MOSH_KEY", key);
+    builder.env("MOSH_KEY", key.as_str());
     builder.env("TERM", "xterm-256color");
     builder.env("LC_ALL", "en_US.UTF-8");
     run(builder, cols, rows)
@@ -151,7 +153,7 @@ mod tests {
     #[test]
     fn reads_the_server_greeting() {
         let output = "\r\n\r\nMOSH CONNECT 60001 4NeCCgvZFe2RnPgrcU1PQw\n\nmosh-server (mosh 1.4.0)\n";
-        assert_eq!(parse_connect(output), Some((60001, "4NeCCgvZFe2RnPgrcU1PQw".into())));
+        assert_eq!(parse_connect(output), Some((60001, Zeroizing::new("4NeCCgvZFe2RnPgrcU1PQw".into()))));
         assert_eq!(parse_connect("sh: mosh-server: not found"), None);
     }
 
