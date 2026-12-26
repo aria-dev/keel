@@ -230,6 +230,7 @@ fn only_members_can_use_a_share_and_only_as_far_as_their_role() {
     assert_eq!(f.call(&owner, "GET", "/v1/shares", None), (200, json!([])));
     assert_eq!(f.call(&owner, "POST", "/v1/shares", Some(new)).0, 409);
     assert!(f.dir.join("deleted-shares").join(id).join("doc.json").exists());
+    assert!(!f.dir.join("deleted-shares").join(id).join("history").exists());
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }

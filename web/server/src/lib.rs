@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
@@ -19,8 +19,11 @@ use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::timeout::TimeoutLayer;
 
 const LINK_SECONDS: u64 = 10 * 60;
+/// Until the answer starts: a download itself may take as long as it takes.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct App {
     /// Holds `release.json` and the file it names.
@@ -216,6 +219,7 @@ pub fn router(site: &Path, releases: &Path) -> Router {
         .route("/download/{file}", get(download))
         .fallback_service(ServeDir::new(site))
         .with_state(app)
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
         .layer(fixed("content-security-policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'"))
         .layer(fixed("x-content-type-options", "nosniff"))
         .layer(fixed("referrer-policy", "no-referrer"))

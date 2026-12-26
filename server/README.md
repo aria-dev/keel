@@ -52,9 +52,17 @@ every member, so the server only holds ciphertext.
 - Public keys are handed out by this server, so sharing trusts it not to swap them.
 - Removing a member stops their access here, but not their copy of the key or of what they
   already downloaded.
-- `/v1/people?email=` puts an email address in the URL: check what your proxy logs.
 - Shares live in `shares/<id>/` with their last 20 versions. Deleted ones are moved to
-  `deleted-shares/`; remove them by hand if you must.
+  `deleted-shares/`, keeping only the latest version.
+- Each owner may use 256 MB for documents, old versions and deleted copies, and own 200 shares.
+  When the space runs out, deleted copies and then the oldest versions are removed. An upload is
+  refused (507) only if current documents alone do not fit.
+
+## Limits
+
+A vault or document request may be 8 MB and any other 16 KB. Four vault or document requests run at
+once; others wait. Once its headers have arrived, a request has 60 seconds to be answered. Slow
+headers are not timed out, so put a reverse proxy in front if that matters.
 
 ## What is stored
 

@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use serde::de::DeserializeOwned;
@@ -148,8 +149,7 @@ impl Store {
     /// Saves if `base` is still current, returning the new revision. Callers
     /// must not run two saves at once.
     pub fn save(&self, user: &str, base: u64, vault: String) -> io::Result<Option<u64>> {
-        let current = self.load(user)?;
-        if current.revision != base {
+        if revision_of(&self.dir(user).join("vault.json"))?.unwrap_or(0) != base {
             return Ok(None);
         }
         let next = Stored {
@@ -187,7 +187,11 @@ impl Store {
     }
 
     pub(crate) fn shares(&self) -> io::Result<Vec<(String, Share)>> {
-        let entries = match fs::read_dir(self.0.join("shares")) {
+        self.shares_in("shares")
+    }
+
+    fn shares_in(&self, folder: &str) -> io::Result<Vec<(String, Share)>> {
+        let entries = match fs::read_dir(self.0.join(folder)) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
@@ -195,7 +199,7 @@ impl Store {
         let mut found = Vec::new();
         for entry in entries {
             let id = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(share) = self.share(&id)? {
+            if let Some(share) = read_json(&self.0.join(folder).join(&id).join("share.json"))? {
                 found.push((id, share));
             }
         }
@@ -224,16 +228,75 @@ impl Store {
         read_json(&self.share_dir(id).join("doc.json"))
     }
 
+    pub(crate) fn document_revision(&self, id: &str) -> io::Result<Option<u64>> {
+        revision_of(&self.share_dir(id).join("doc.json"))
+    }
+
     pub(crate) fn save_document(&self, id: &str, doc: &Document) -> io::Result<()> {
         let bytes = serde_json::to_vec(doc).map_err(io::Error::other)?;
         save_version(&self.share_dir(id), "doc.json", doc.revision, &bytes)
     }
 
-    /// Moves the share aside rather than deleting it.
+    /// Moves the share aside rather than deleting it, without its old versions.
     pub(crate) fn delete_share(&self, id: &str) -> io::Result<()> {
         let deleted = self.0.join("deleted-shares");
         private_dir(&deleted)?;
-        fs::rename(self.share_dir(id), deleted.join(id))
+        fs::rename(self.share_dir(id), deleted.join(id))?;
+        match fs::remove_dir_all(deleted.join(id).join("history")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes room for `need` more bytes of documents belonging to `owner`, who
+    /// may use `cap`. Deleted shares go first, then old versions, oldest first.
+    /// `false` if the current documents alone leave no room; nothing is removed
+    /// then. `replacing` is the share whose document is about to be overwritten.
+    pub(crate) fn make_room(&self, owner: &str, replacing: Option<&str>, need: u64, cap: u64) -> io::Result<bool> {
+        let mut kept = need;
+        // (is a live share's history, when written, size, file)
+        let mut spare = Vec::new();
+        for (folder, live) in [("deleted-shares", false), ("shares", true)] {
+            for (id, share) in self.shares_in(folder)? {
+                if share.owner != owner {
+                    continue;
+                }
+                let dir = self.0.join(folder).join(&id);
+                let mut add = |path: PathBuf| -> io::Result<()> {
+                    if let Some((size, written)) = size_of(&path)? {
+                        spare.push((live, written, size, path));
+                    }
+                    Ok(())
+                };
+                if !live {
+                    add(dir.join("doc.json"))?;
+                } else if replacing != Some(id.as_str()) {
+                    kept += size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
+                }
+                match fs::read_dir(dir.join("history")) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            add(entry?.path())?;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if kept > cap {
+            return Ok(false);
+        }
+        let mut total = kept + spare.iter().map(|(_, _, size, _)| size).sum::<u64>();
+        spare.sort();
+        for (_, _, size, path) in spare {
+            if total <= cap {
+                break;
+            }
+            fs::remove_file(path)?;
+            total -= size;
+        }
+        Ok(true)
     }
 
     fn share_dir(&self, id: &str) -> PathBuf {
@@ -293,6 +356,38 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
 }
 
+fn size_of(path: &Path) -> io::Result<Option<(u64, SystemTime)>> {
+    match fs::metadata(path) {
+        Ok(found) => Ok(Some((found.len(), found.modified()?))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The revision of a saved vault or document, without reading all of it: we
+/// write that field first.
+fn revision_of(path: &Path) -> io::Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Only {
+        revision: u64,
+    }
+    let mut start = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => file.take(64).read_to_end(&mut start)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let quick = start.strip_prefix(br#"{"revision":"#).and_then(|rest| {
+        let end = rest.iter().position(|b| *b == b',')?;
+        std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    });
+    match quick {
+        Some(revision) => Ok(Some(revision)),
+        // Laid out some other way, say edited by hand.
+        None => Ok(read_json::<Only>(path)?.map(|o| o.revision)),
+    }
+}
+
 /// Writes `file` in `dir` and keeps a copy among the last versions in `history/`.
 fn save_version(dir: &Path, file: &str, revision: u64, bytes: &[u8]) -> io::Result<()> {
     let history = dir.join("history");
@@ -335,4 +430,68 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("tosh-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        (dir.clone(), Store::new(dir).unwrap())
+    }
+
+    fn add(store: &Store, id: &str, owner: &str, length: usize) {
+        let share = Share {
+            owner: owner.into(),
+            members: BTreeMap::new(),
+        };
+        let doc = Document {
+            revision: 1,
+            doc: "x".repeat(length),
+        };
+        store.create_share(id, &share, &doc).unwrap();
+    }
+
+    #[test]
+    fn an_owner_over_the_cap_loses_deleted_copies_then_history_then_is_refused() {
+        let (dir, store) = scratch("cap");
+        add(&store, "old", "me", 1000);
+        add(&store, "live", "me", 1000);
+        add(&store, "theirs", "you", 1000);
+        store.delete_share("old").unwrap();
+        assert!(!dir.join("deleted-shares/old/history").exists());
+        let deleted = dir.join("deleted-shares/old/doc.json");
+        let history = dir.join("shares/live/history/1.json");
+
+        // Room for all of it: nothing goes.
+        assert!(store.make_room("me", None, 100, 10_000).unwrap());
+        assert!(deleted.exists() && history.exists());
+        // Too big however much is removed: refused, and nothing goes.
+        assert!(!store.make_room("me", None, 3000, 3000).unwrap());
+        assert!(deleted.exists() && history.exists());
+        assert!(store.make_room("me", None, 100, 2500).unwrap());
+        assert!(!deleted.exists() && history.exists());
+        assert!(store.make_room("me", None, 100, 1500).unwrap());
+        assert!(!history.exists() && dir.join("shares/live/doc.json").exists());
+        // The document being replaced does not count.
+        assert!(store.make_room("me", Some("live"), 1400, 1500).unwrap());
+        assert!(dir.join("shares/theirs/history/1.json").exists());
+        assert!(store.share_taken("old").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_revision_is_read_from_the_start_of_the_file() {
+        let (dir, _) = scratch("revision");
+        let path = dir.join("doc.json");
+        assert_eq!(revision_of(&path).unwrap(), None);
+        // The rest is never looked at, so need not even be complete.
+        fs::write(&path, br#"{"revision":42,"doc":"cut off"#).unwrap();
+        assert_eq!(revision_of(&path).unwrap(), Some(42));
+        fs::write(&path, br#"{ "doc": "d", "revision": 7 }"#).unwrap();
+        assert_eq!(revision_of(&path).unwrap(), Some(7));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

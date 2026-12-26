@@ -15,7 +15,13 @@ ip=$(tailscale ip -4 | head -1)
 id tosh >/dev/null 2>&1 || sudo useradd --system --home-dir /var/lib/tosh-server --shell /usr/sbin/nologin tosh
 sudo install -m 755 "$STAGE/tosh-server" /usr/local/bin/tosh-server
 sudo install -m 644 "$STAGE/tosh-server.service" /etc/systemd/system/tosh-server.service
-printf 'LISTEN=%s:8787\n' "$ip" | sudo tee /etc/tosh-server.env >/dev/null
+# Only LISTEN is ours: keep whatever else the operator put there, such as TOSH_OIDC_*.
+env_file=${TOSH_ENV_FILE:-/etc/tosh-server.env}
+{
+  printf 'LISTEN=%s:8787\n' "$ip"
+  if sudo test -f "$env_file"; then sudo sed '/^LISTEN=/d' "$env_file"; fi
+} >"$STAGE/env"
+sudo tee "$env_file" <"$STAGE/env" >/dev/null
 rm -rf "$STAGE"
 sudo systemctl daemon-reload
 sudo systemctl enable --quiet tosh-server

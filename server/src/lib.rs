@@ -1,18 +1,22 @@
 //! The Tosh sync server. It holds vaults it cannot read and checks that an
 //! upload is based on the latest copy; devices do the merging.
 
+mod limits;
 mod oidc;
 mod sharing;
 mod store;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::{StatusCode, header, request::Parts};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use oidc::Refused;
 
@@ -20,6 +24,13 @@ pub use oidc::Oidc;
 pub use store::{Activity, Store, Stored};
 
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// For requests that carry no vault or document.
+const SMALL_BODY_LIMIT: usize = 16 * 1024;
+/// How many requests may handle a vault or document at once. Each can hold
+/// about three times `BODY_LIMIT`, and the service has 128 MB.
+const LARGE_AT_ONCE: usize = 4;
+/// Covers reading the body and waiting for a turn. Devices give up after 20 s.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FIELD_LIMIT: usize = 256;
 
 struct App {
@@ -27,6 +38,39 @@ struct App {
     oidc: Option<Oidc>,
     /// Keeps "check the revision, then write" from interleaving.
     writes: Mutex<()>,
+}
+
+/// Who the request's bearer token belongs to.
+#[derive(Clone)]
+enum Caller {
+    /// An account made with `add-user`.
+    Token(String),
+    SignedIn(SignedIn),
+}
+
+/// Reads the answer left by `authenticate`, or else finds out now.
+async fn caller(parts: &Parts, app: &App) -> Result<Caller, StatusCode> {
+    if let Some(known) = parts.extensions.get::<Caller>() {
+        return Ok(known.clone());
+    }
+    let token = bearer(parts)?;
+    // Our own tokens are base32, so only a sign-in token has dots.
+    match &app.oidc {
+        Some(oidc) if token.contains('.') => signed_in(app, oidc, token).await.map(Caller::SignedIn),
+        _ => {
+            let user = app.store.user_for(token).map_err(internal)?;
+            user.map(Caller::Token).ok_or(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+
+/// Settles who is asking before the request goes further, so that one which
+/// will be refused never takes a turn meant for a vault or document.
+async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Result<Response, StatusCode> {
+    let (mut parts, body) = request.into_parts();
+    let known = caller(&parts, &app).await?;
+    parts.extensions.insert(known);
+    Ok(next.run(Request::from_parts(parts, body)).await)
 }
 
 /// The account named by the request's bearer token: either one made with
@@ -37,20 +81,16 @@ impl FromRequestParts<Arc<App>> for User {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
-        let token = bearer(parts)?;
-        // Our own tokens are base32, so only a sign-in token has dots.
-        match &app.oidc {
-            Some(oidc) if token.contains('.') => signed_in(app, oidc, token).await.map(|s| User(s.id)),
-            _ => {
-                let user = app.store.user_for(token).map_err(internal)?;
-                user.map(User).ok_or(StatusCode::UNAUTHORIZED)
-            }
-        }
+        Ok(User(match caller(parts, app).await? {
+            Caller::Token(id) => id,
+            Caller::SignedIn(account) => account.id,
+        }))
     }
 }
 
 /// An account that signed in through OIDC. Sharing is only for these, as the
 /// provider is what says who someone is.
+#[derive(Clone)]
 struct SignedIn {
     id: String,
     name: String,
@@ -61,13 +101,9 @@ impl FromRequestParts<Arc<App>> for SignedIn {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
-        let token = bearer(parts)?;
-        match &app.oidc {
-            Some(oidc) if token.contains('.') => signed_in(app, oidc, token).await,
-            _ => Err(match app.store.user_for(token).map_err(internal)? {
-                Some(_) => StatusCode::FORBIDDEN,
-                None => StatusCode::UNAUTHORIZED,
-            }),
+        match caller(parts, app).await? {
+            Caller::SignedIn(account) => Ok(account),
+            Caller::Token(_) => Err(StatusCode::FORBIDDEN),
         }
     }
 }
@@ -171,12 +207,24 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         oidc,
         writes: Mutex::new(()),
     });
+    let large = Router::new()
+        .route("/v1/vault", get(download).put(upload))
+        .merge(sharing::document_routes())
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .route_layer(from_fn_with_state(
+            Arc::new(Semaphore::new(LARGE_AT_ONCE)),
+            limits::one_of_few,
+        ))
+        // Added last, so it runs first.
+        .route_layer(from_fn_with_state(app.clone(), authenticate));
     Router::new()
         .route("/v1/health", get(|| async { "tosh-server" }))
         .route("/v1/auth", get(methods))
-        .route("/v1/vault", get(download).put(upload))
         .route("/v1/activity", post(record))
         .merge(sharing::routes())
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
+        .merge(large)
+        .layer(from_fn_with_state(REQUEST_TIMEOUT, limits::time_limit))
+        .layer(from_fn(limits::private_answers))
         .with_state(app)
 }

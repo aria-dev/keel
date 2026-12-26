@@ -35,13 +35,9 @@ async fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
             let oidc = oidc()?;
             let app = router(Store::new(dir)?, oidc);
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            println!("listening on {listen}");
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    // Without a handler the default action still stops the process.
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            let stop = stop_signal()?;
+            println!("listening on {}", listener.local_addr()?);
+            axum::serve(listener, app).with_graceful_shutdown(stop).await?;
         }
         ["add-user", name] => {
             let token = Store::new(dir)?.add_user(name)?;
@@ -57,6 +53,22 @@ async fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+/// Resolves on ctrl-c, or on SIGTERM as sent by Docker and systemd. Listening
+/// starts now, not when first awaited.
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 fn oidc() -> Result<Option<Oidc>, String> {

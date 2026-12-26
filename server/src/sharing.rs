@@ -16,16 +16,23 @@ use crate::{App, FIELD_LIMIT, Saved, SignedIn, internal};
 const PUBLIC_KEY_LIMIT: usize = 64;
 const SHARES_PER_OWNER: usize = 200;
 const MEMBERS_PER_SHARE: usize = 50;
+/// Disk for one owner's documents, their old versions and deleted copies.
+const BYTES_PER_OWNER: u64 = 256 * 1024 * 1024;
 
 type Reply<T> = Result<T, StatusCode>;
+
+/// The routes that carry whole documents, or read many.
+pub(crate) fn document_routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/v1/shares", get(list).post(create))
+        .route("/v1/shares/{id}", get(download).put(upload).delete(remove))
+}
 
 pub(crate) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/me", put(publish))
         // A body, not a query string: addresses stay out of proxy logs.
         .route("/v1/people", post(find))
-        .route("/v1/shares", get(list).post(create))
-        .route("/v1/shares/{id}", get(download).put(upload).delete(remove))
         .route("/v1/shares/{id}/members", get(members))
         .route(
             "/v1/shares/{id}/members/{account}",
@@ -114,6 +121,11 @@ async fn create(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<NewS
     if shares.iter().filter(|(_, s)| s.owner == me.id).count() >= SHARES_PER_OWNER {
         return Err(StatusCode::INSUFFICIENT_STORAGE);
     }
+    let doc = Document {
+        revision: 1,
+        doc: body.doc,
+    };
+    make_room(&app, &me.id, None, &doc)?;
     let owner = Member {
         name: me.name,
         email: me.email.unwrap_or_default(),
@@ -123,10 +135,6 @@ async fn create(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<NewS
     let share = Share {
         members: [(me.id.clone(), owner)].into(),
         owner: me.id,
-    };
-    let doc = Document {
-        revision: 1,
-        doc: body.doc,
     };
     app.store.create_share(&body.id, &share, &doc).map_err(internal)?;
     Ok(Json(Saved { revision: doc.revision }))
@@ -149,7 +157,7 @@ async fn list(State(app): State<Arc<App>>, me: SignedIn) -> Reply<Json<Vec<Summa
             continue;
         };
         // Missing only if the share was deleted just now.
-        let Some(doc) = app.store.document(&id).map_err(internal)? else {
+        let Some(revision) = app.store.document_revision(&id).map_err(internal)? else {
             continue;
         };
         found.push(Summary {
@@ -161,7 +169,7 @@ async fn list(State(app): State<Arc<App>>, me: SignedIn) -> Reply<Json<Vec<Summa
             mine: share.owner == me.id,
             editor: mine.editor,
             sealed_key: mine.sealed_key.clone(),
-            revision: doc.revision,
+            revision,
             id,
         });
     }
@@ -193,16 +201,17 @@ async fn upload(
     }
     let current = app
         .store
-        .document(&id)
+        .document_revision(&id)
         .map_err(internal)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    if current.revision != body.base {
+    if current != body.base {
         return Err(StatusCode::CONFLICT);
     }
     let next = Document {
-        revision: current.revision + 1,
+        revision: current + 1,
         doc: body.doc,
     };
+    make_room(&app, &share.owner, Some(&id), &next)?;
     app.store.save_document(&id, &next).map_err(internal)?;
     Ok(Json(Saved {
         revision: next.revision,
@@ -290,6 +299,16 @@ async fn remove_member(
     share.members.remove(&account).ok_or(StatusCode::NOT_FOUND)?;
     app.store.save_share(&id, &share).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuses a document its owner has no space left for.
+fn make_room(app: &App, owner: &str, replacing: Option<&str>, doc: &Document) -> Reply<()> {
+    // Twice over: the current copy and the one in its history.
+    let need = 2 * doc.doc.len() as u64;
+    let fits = app.store.make_room(owner, replacing, need, BYTES_PER_OWNER);
+    fits.map_err(internal)?
+        .then_some(())
+        .ok_or(StatusCode::INSUFFICIENT_STORAGE)
 }
 
 /// The share, if `id` is well formed and the caller belongs to it.
