@@ -20,6 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(|oidc| oidc)
+    }
+
+    fn with(configure: impl FnOnce(Oidc) -> Oidc) -> Self {
         let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
         let key = EncodingKey::from_rsa_der(private.to_pkcs1_der().unwrap().as_bytes());
         let mut jwk = Jwk::from_encoding_key(&key, Algorithm::RS256).unwrap();
@@ -52,7 +56,7 @@ impl Fixture {
         let dir = std::env::temp_dir().join(format!("tosh-sharing-{}-{unique}", std::process::id()));
         let (listener, server) = bind();
         let oidc = Oidc::new(issuer.clone(), "tosh".into(), None).unwrap();
-        serve(listener, router(Store::new(&dir).unwrap(), Some(oidc)));
+        serve(listener, router(Store::new(&dir).unwrap(), Some(configure(oidc))));
         Self {
             _runtime: runtime,
             server,
@@ -63,12 +67,16 @@ impl Fixture {
     }
 
     fn token(&self, subject: &str, email: Option<&str>) -> String {
+        self.token_verified(subject, email, false.into())
+    }
+
+    fn token_verified(&self, subject: &str, email: Option<&str>, verified: Value) -> String {
         let mut claims = json!({
             "iss": self.issuer,
             "aud": "tosh",
             "sub": subject,
             "preferred_username": subject,
-            "email_verified": false,
+            "email_verified": verified,
             "exp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600,
         });
         if let Some(email) = email {
@@ -258,6 +266,49 @@ fn people_are_found_by_the_email_in_their_token() {
     assert_eq!(f.call(&token, "PUT", "/v1/me", key).0, 403);
     assert_eq!(f.call(&token, "GET", "/v1/shares", None).0, 403);
     assert_eq!(f.call("wrong", "GET", "/v1/shares", None).0, 401);
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+#[test]
+fn a_verified_email_can_be_required_for_sharing() {
+    let f = Fixture::with(|oidc| oidc.require_verified_email(true));
+    let key = Some(json!({ "public_key": "a2V5" }));
+    let wanted = |email: &str| Some(json!({ "email": email }));
+    let asha = f.token_verified("asha", Some("asha@example.com"), true.into());
+    let asha_id = f.publish(&asha, "asha@example.com");
+
+    // Claiming her address unverified neither shares nor gets in her way.
+    let claimant = f.token("claimant", Some("asha@example.com"));
+    for (method, path, body) in [
+        ("PUT", "/v1/me", key.clone()),
+        ("POST", "/v1/people", wanted("asha@example.com")),
+        ("GET", "/v1/shares", None),
+        ("GET", "/v1/shares/0123456789abcdef0123456789abcdef", None),
+    ] {
+        assert_eq!(f.call(&claimant, method, path, body).0, 422, "{method} {path}");
+    }
+    assert_eq!(f.call(&claimant, "GET", "/v1/vault", None).0, 200);
+    assert_eq!(f.call(&asha, "POST", "/v1/people", wanted("asha@example.com")).1["account"], asha_id);
+
+    // Some providers send the claim as text.
+    let ravi = f.token_verified("ravi", Some("ravi@example.com"), "true".into());
+    f.publish(&ravi, "ravi@example.com");
+
+    // A profile saved before verification was recorded: not found, and not
+    // added to a share, until that account publishes again.
+    let profile = f.dir.join("users").join(&asha_id).join("profile.json");
+    let old = json!({ "public_key": "a2V5", "email": "asha@example.com", "name": "asha" });
+    std::fs::write(&profile, old.to_string()).unwrap();
+    assert_eq!(f.call(&ravi, "POST", "/v1/people", wanted("asha@example.com")).0, 404);
+    let id = "0123456789abcdef0123456789abcdef";
+    let new = json!({ "id": id, "sealed_key": "k", "doc": "d" });
+    assert_eq!(f.call(&ravi, "POST", "/v1/shares", Some(new)).0, 200);
+    let member = format!("/v1/shares/{id}/members/{asha_id}");
+    let access = Some(json!({ "editor": false, "sealed_key": "k" }));
+    assert_eq!(f.call(&ravi, "PUT", &member, access.clone()).0, 404);
+    assert_eq!(f.call(&asha, "PUT", "/v1/me", key).0, 200);
+    assert_eq!(f.call(&ravi, "PUT", &member, access).0, 204);
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }

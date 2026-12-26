@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::{agent, check_url};
 use crate::{Error, now};
@@ -36,6 +37,13 @@ pub struct Session {
     expires_at: u64,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+        self.access_token.zeroize();
+    }
+}
+
 impl Session {
     /// Tells the provider to forget this device's sign-in. Best effort: signing
     /// out must work offline, where the token then simply expires unused.
@@ -43,14 +51,15 @@ impl Session {
         let Some(endpoint) = &self.revocation_endpoint else {
             return;
         };
+        let form = query(&[
+            ("client_id", &self.client_id),
+            ("token", &self.refresh_token),
+            ("token_type_hint", "refresh_token"),
+        ]);
         let _ = agent()
             .post(endpoint)
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .send(query(&[
-                ("client_id", &self.client_id),
-                ("token", &self.refresh_token),
-                ("token_type_hint", "refresh_token"),
-            ]));
+            .send(form.as_str());
     }
 
     pub(crate) fn access_token(&self) -> &str {
@@ -64,7 +73,7 @@ impl Session {
         if now() + MARGIN < self.expires_at {
             return Ok(false);
         }
-        let tokens = request_tokens(
+        let mut tokens = request_tokens(
             &self.token_endpoint,
             &[
                 ("grant_type", "refresh_token"),
@@ -72,9 +81,11 @@ impl Session {
                 ("refresh_token", &self.refresh_token),
             ],
         )?;
-        self.access_token = tokens.access_token;
+        self.access_token.zeroize();
+        self.access_token = std::mem::take(&mut tokens.access_token);
         self.expires_at = now() + tokens.expires_in;
-        if let Some(token) = tokens.refresh_token {
+        if let Some(token) = tokens.refresh_token.take() {
+            self.refresh_token.zeroize();
             self.refresh_token = token;
         }
         Ok(true)
@@ -88,6 +99,14 @@ struct Tokens {
     expires_in: u64,
     refresh_token: Option<String>,
     id_token: Option<String>,
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+        self.id_token.zeroize();
+    }
 }
 
 fn five_minutes() -> u64 {
@@ -167,7 +186,7 @@ pub fn begin_sign_in(server: &str) -> Result<Login, Error> {
         "{}{}{}",
         discovery.authorization_endpoint,
         if discovery.authorization_endpoint.contains('?') { "&" } else { "?" },
-        query(&[
+        *query(&[
             ("response_type", "code"),
             ("client_id", &provider.client_id),
             ("redirect_uri", &redirect),
@@ -202,7 +221,7 @@ impl Login {
     /// Waits for the browser to come back, then collects the tokens.
     pub fn finish(self, timeout: Duration, cancelled: &AtomicBool) -> Result<Session, Error> {
         let code = self.wait_for_code(timeout, cancelled)?;
-        let tokens = request_tokens(
+        let mut tokens = request_tokens(
             &self.token_endpoint,
             &[
                 ("grant_type", "authorization_code"),
@@ -214,6 +233,7 @@ impl Login {
         )?;
         let refresh_token = tokens
             .refresh_token
+            .take()
             .ok_or_else(|| failed("the provider gave no refresh token; allow the offline_access scope"))?;
         let identity = identity(tokens.id_token.as_deref().unwrap_or(&tokens.access_token))?;
         Ok(Session {
@@ -224,7 +244,7 @@ impl Login {
             token_endpoint: self.token_endpoint,
             revocation_endpoint: self.revocation_endpoint,
             refresh_token,
-            access_token: tokens.access_token,
+            access_token: std::mem::take(&mut tokens.access_token),
             expires_at: now() + tokens.expires_in,
         })
     }
@@ -300,7 +320,7 @@ fn request_tokens(endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens, Error
     let mut response = agent()
         .post(endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(query(form))
+        .send(query(form).as_str())
         .map_err(|e| failed(format!("cannot reach the sign-in provider: {e}")))?;
     match response.status().as_u16() {
         200 => {}
@@ -309,6 +329,7 @@ fn request_tokens(endpoint: &str, form: &[(&str, &str)]) -> Result<Tokens, Error
         status => return Err(failed(format!("the sign-in provider answered with error {status}"))),
     }
     let text = response.body_mut().read_to_string().map_err(|e| failed(e.to_string()))?;
+    let text = Zeroizing::new(text);
     serde_json::from_str(&text).map_err(|_| failed("the sign-in provider sent an unexpected reply"))
 }
 
@@ -328,16 +349,29 @@ fn identity(jwt: &str) -> Result<Identity, Error> {
         .ok_or_else(|| failed("the sign-in provider sent an unreadable token"))
 }
 
-fn query(pairs: &[(&str, &str)]) -> String {
-    let encode = |text: &str| -> String {
-        text.bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
-                _ => format!("%{b:02X}"),
-            })
-            .collect()
-    };
-    pairs.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&")
+fn query(pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    // Sized for the worst case, so that growing leaves no copies of a token behind.
+    let size = pairs.iter().map(|(k, v)| k.len() + 3 * v.len() + 2).sum();
+    let mut out = Zeroizing::new(String::with_capacity(size));
+    for (at, (key, value)) in pairs.iter().enumerate() {
+        if at > 0 {
+            out.push('&');
+        }
+        out.push_str(key);
+        out.push('=');
+        for b in value.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+                _ => {
+                    let digits = b"0123456789ABCDEF";
+                    out.push('%');
+                    out.push(digits[usize::from(b >> 4)] as char);
+                    out.push(digits[usize::from(b & 15)] as char);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn decode(text: &str) -> String {

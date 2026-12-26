@@ -4,7 +4,7 @@ import { confirm } from './dialog.svelte.js';
 const EVERY = 60_000;
 const AFTER_CHANGE = 2_000;
 
-export const sync = $state({ status: null, error: '', busy: false });
+export const sync = $state({ status: null, error: '', busy: false, pending: [] });
 
 let changed = () => {};
 let allowed = () => false;
@@ -13,7 +13,10 @@ let pending;
 export async function loadStatus() {
   try {
     sync.status = await api.syncStatus();
-    if (!sync.status) sync.error = '';
+    if (!sync.status) {
+      sync.error = '';
+      sync.pending = [];
+    }
   } catch (e) {
     sync.error = String(e);
   }
@@ -25,6 +28,7 @@ export async function syncNow() {
   try {
     const outcome = await api.syncNow();
     sync.error = outcome.problems.join(' ');
+    sync.pending = outcome.pending;
     if (outcome.changed) await changed();
   } catch (e) {
     sync.error = String(e);
@@ -65,6 +69,7 @@ export function startSync(onChanged, isAllowed) {
   allowed = isAllowed;
   sync.status = null;
   sync.error = '';
+  sync.pending = [];
   // Outside the caller's effect, so reading state here does not restart it.
   queueMicrotask(() => loadStatus().then(syncNow));
   const timer = setInterval(syncNow, EVERY);

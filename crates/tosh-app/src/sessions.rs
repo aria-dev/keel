@@ -201,17 +201,17 @@ pub(crate) async fn ssh_connect(
             .find(|h| h.id == host_id)
             .ok_or_else(|| Error::Invalid("no such host".into()))?;
         let settings = data.effective(host);
-        let credential = match settings.auth {
+        let credential = match &settings.auth {
             Auth::Inherit | Auth::Auto => Credential::Auto {
                 identity_files: Vec::new(),
                 use_agent: true,
             },
-            Auth::Password { password } => Credential::Password(password.into()),
+            Auth::Password { password } => Credential::Password(password.clone().into()),
             Auth::Key { key_id } => {
                 let key = data
                     .keys
                     .iter()
-                    .find(|k| k.id == key_id)
+                    .find(|k| &k.id == key_id)
                     .ok_or_else(|| Error::Invalid("key not found".into()))?;
                 Credential::Key {
                     private_key: key.private_key.clone().into(),

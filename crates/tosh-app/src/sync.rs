@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::State;
 use tosh_core::Root;
+use tosh_ssh::Zeroizing;
 use tosh_sync::{Activity, Credential, Error, Member, Outcome, Person, Session, Status};
 
 use crate::AppState;
@@ -102,12 +103,13 @@ pub(crate) async fn sync_connect(
     password: Option<String>,
     record_activity: bool,
 ) -> Reply<Joined> {
+    let (token, password) = (Zeroizing::new(token), password.map(Zeroizing::new));
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
     let signed_in = Arc::clone(&state.signed_in);
     let result = exclusive(&state, move || {
         let mut session = pending(&signed_in);
         let credential = credential(&token, &mut session)?;
-        let outcome = tosh_sync::connect(&vault, &path, &server, credential, password.as_deref(), record_activity)?;
+        let outcome = tosh_sync::connect(&vault, &path, &server, credential, password.as_ref().map(|p| p.as_str()), record_activity)?;
         *session = None;
         Ok(outcome)
     })
@@ -136,6 +138,7 @@ pub(crate) async fn sync_disconnect(state: State<'_, AppState>) -> Reply<()> {
 /// Asked on first launch, after signing in and before there is a vault here.
 #[tauri::command]
 pub(crate) async fn sync_has_vault(state: State<'_, AppState>, server: String, token: String) -> Reply<bool> {
+    let token = Zeroizing::new(token);
     let signed_in = Arc::clone(&state.signed_in);
     exclusive(&state, move || {
         let mut session = pending(&signed_in);
@@ -190,6 +193,7 @@ pub(crate) async fn sync_restore(
     token: String,
     password: String,
 ) -> Reply<()> {
+    let (token, password) = (Zeroizing::new(token), Zeroizing::new(password));
     let (vault_path, path) = (state.vault_path.clone(), state.sync_path.clone());
     let signed_in = Arc::clone(&state.signed_in);
     let vault = exclusive(&state, move || {
@@ -239,6 +243,22 @@ pub(crate) async fn share_members(state: State<'_, AppState>, share: String) -> 
 pub(crate) async fn share_remove(state: State<'_, AppState>, share: String, member: String) -> Reply<()> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
     exclusive(&state, move || tosh_sync::remove_member(&vault, &path, &share, &member))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_accept(state: State<'_, AppState>, share: String, revision: u64) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::accept(&vault, &path, &share, revision))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_decline(state: State<'_, AppState>, share: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::decline(&vault, &path, &share))
         .await?
         .map_err(text)
 }

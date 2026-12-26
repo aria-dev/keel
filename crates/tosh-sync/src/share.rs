@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tosh_core::{Data, Identity, Link, Project, Root, fingerprint, merge, new_id};
+use tosh_core::{Auth, Data, Identity, Link, Project, Root, fingerprint, merge, new_id};
 
 use crate::client::Client;
 use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
@@ -45,6 +45,60 @@ pub struct Member {
     pub name: String,
     pub email: String,
     pub editor: bool,
+}
+
+/// A share offered to us and not yet accepted. Nothing of it is in the vault.
+#[derive(Debug, Serialize)]
+pub struct Invite {
+    pub id: String,
+    /// As the server reports it: the contents are not signed by the sender.
+    pub owner: String,
+    pub editor: bool,
+    /// Of the contents described here; only these can be accepted.
+    pub revision: u64,
+    pub kind: Root,
+    /// Groups, then what accepting would add to them.
+    pub folders: Vec<String>,
+    pub hosts: Vec<InvitedHost>,
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InvitedHost {
+    pub label: String,
+    pub address: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub sign_in: &'static str,
+}
+
+impl Invite {
+    fn new(entry: &Summary, revision: u64, kind: Root, contents: &Data) -> Self {
+        let host = |h: &tosh_core::Host| {
+            let effective = contents.effective(h);
+            InvitedHost {
+                label: h.label.clone(),
+                address: h.address.clone(),
+                port: effective.port,
+                username: effective.username,
+                sign_in: match effective.auth {
+                    Auth::Password { .. } => "saved password",
+                    Auth::Key { .. } => "private key",
+                    Auth::Auto | Auth::Inherit => "your own SSH setup",
+                },
+            }
+        };
+        Self {
+            id: entry.id.clone(),
+            owner: entry.owner.clone(),
+            editor: entry.editor,
+            revision,
+            kind,
+            folders: contents.folders.iter().map(|f| f.name.clone()).collect(),
+            hosts: contents.hosts.iter().map(host).collect(),
+            keys: contents.keys.iter().map(|k| k.name.clone()).collect(),
+        }
+    }
 }
 
 fn parse<T: DeserializeOwned>(reply: Option<String>) -> Result<T, Error> {
@@ -104,6 +158,17 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
     if !link.mine {
         let held = data.extract(&link);
         data.apply_share(&link, &held, &Data::default(), "");
+        // Also those no longer in use in it, say after we chose a key of our own.
+        let arrived: Vec<String> = data
+            .keys
+            .iter()
+            .filter(|k| k.origin == [link.id.as_str()])
+            .map(|k| k.id.clone())
+            .collect();
+        for key in arrived {
+            // Fails, rightly, if something else still uses the key.
+            let _ = data.delete_key(&key);
+        }
         let emptied = |p: &Project| {
             p.name == RECEIVED
                 && !data.folders.iter().any(|f| f.project_id == p.id)
@@ -145,7 +210,8 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
     listed.sort_by_key(|s| !known.iter().any(|l| l.id == s.id));
     let mut outcome = Outcome::default();
     for entry in &listed {
-        if let Err(error) = update(slot, client, settings, &identity, &me, entry) {
+        let updated = update(slot, client, settings, &identity, &me, entry);
+        if let Err(error) = updated.map(|invite| outcome.pending.extend(invite)) {
             let whose = if entry.mine { "you" } else { &entry.owner };
             let problem = format!("Share from {whose}: {error}.");
             // A refused share never reached the vault, so has nothing to lose.
@@ -160,7 +226,35 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
     Ok(outcome)
 }
 
-/// Brings one share up to date, accepting it if it is new.
+/// Opens a share this vault has not accepted, with the revision read.
+fn arrival(client: &Client, identity: &Identity, entry: &Summary) -> Result<Option<(Link, Data, u64)>, Error> {
+    let remote: Document = parse(client.call("GET", &format!("/v1/shares/{}", entry.id), None)?)?;
+    let arrived = Link::received(
+        identity,
+        entry.id.clone(),
+        &entry.sealed_key,
+        entry.owner.clone(),
+        entry.editor,
+        &remote.doc,
+    )?;
+    Ok(arrived.map(|(link, contents)| (link, contents, remote.revision)))
+}
+
+/// Puts a new share into the vault, returning what was taken from it.
+fn add(data: &mut Data, link: Link, contents: &Data) -> Result<Data, Error> {
+    if data.claims_ours(contents) {
+        return Err(Error::Server(
+            "not accepted, as it includes items already in your vault".into(),
+        ));
+    }
+    let project = received_project(data);
+    let accepted = data.apply_share(&link, &Data::default(), contents, &project);
+    data.shares.push(link);
+    Ok(accepted)
+}
+
+/// Brings one share up to date. A new one is only described, for the user to
+/// accept or decline.
 fn update(
     slot: &Slot,
     client: &Client,
@@ -168,42 +262,21 @@ fn update(
     identity: &Identity,
     me: &str,
     entry: &Summary,
-) -> Result<(), Error> {
+) -> Result<Option<Invite>, Error> {
     let known = data(slot)?.shares.iter().find(|l| l.id == entry.id).cloned();
     let url = format!("/v1/shares/{}", entry.id);
     let Some(mut link) = known else {
         // Our own share that this vault no longer mentions is left alone.
         if entry.mine {
-            return Ok(());
+            return Ok(None);
         }
-        let remote: Document = parse(client.call("GET", &url, None)?)?;
-        let arrived = Link::received(
-            identity,
-            entry.id.clone(),
-            &entry.sealed_key,
-            entry.owner.clone(),
-            entry.editor,
-            &remote.doc,
-        )?;
-        let Some((link, contents)) = arrived else {
-            return Ok(());
+        let Some((link, contents, revision)) = arrival(client, identity, entry)? else {
+            return Ok(None);
         };
-        let accepted = edit(slot, |d| {
-            if d.claims_ours(&contents) {
-                return None;
-            }
-            let project = received_project(d);
-            let accepted = d.apply_share(&link, &Data::default(), &contents, &project);
-            d.shares.push(link);
-            Some(accepted)
-        })?;
-        let Some(accepted) = accepted else {
-            return Err(Error::Server(
-                "not accepted, as it includes items already in your vault".into(),
-            ));
-        };
-        settings.shares.insert(entry.id.clone(), accepted);
-        return Ok(());
+        let kind = link.kind;
+        // Tried on a copy, to describe exactly what accepting would add.
+        let accepted = add(&mut data(slot)?, link, &contents)?;
+        return Ok(Some(Invite::new(entry, revision, kind, &accepted)));
     };
 
     link.editor = entry.editor;
@@ -213,14 +286,14 @@ fn update(
         client.call("DELETE", &target, None)?;
         edit(slot, |d| drop_link(d, &link.id, settings.shares.get(&link.id)))?;
         settings.shares.remove(&link.id);
-        return Ok(());
+        return Ok(None);
     }
 
     let remote: Document = parse(client.call("GET", &url, None)?)?;
     let theirs = link.open(&remote.doc)?;
     let base = settings.shares.get(&link.id).filter(|_| link.editor);
     let (merged, agreed) = edit(slot, |d| {
-        let ours = d.extract(&link);
+        let ours = d.publishable(&link, settings.shares.get(&link.id), &theirs);
         // Without a common ancestor on this device, the share is the truth.
         let merged = base.map_or_else(|| theirs.clone(), |base| merge(base, &ours, &theirs).data);
         // The group or host exists, so it keeps its place.
@@ -234,12 +307,51 @@ fn update(
         let body = json!({ "base": remote.revision, "doc": link.seal(&merged)? });
         // Someone saved first: keep the old ancestor and merge next time.
         if client.call("PUT", &url, Some(body))?.is_none() {
-            return Ok(());
+            return Ok(None);
         }
     }
     // Not `merged`: what was turned away must not count as ever having been ours.
     settings.shares.insert(link.id.clone(), agreed);
+    Ok(None)
+}
+
+/// Adds a pending share to the vault, if it is still what was described.
+pub fn accept(slot: &Slot, path: &Path, share: &str, revision: u64) -> Result<(), Error> {
+    // Another device may have accepted it already.
+    crate::sync(slot, path)?;
+    let (mut settings, client) = account(slot, path)?;
+    let (identity, _) = publish(slot, &client)?;
+    if data(slot)?.shares.iter().any(|l| l.id == share) {
+        return Ok(());
+    }
+    let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
+    let gone = || Error::Server("that share is no longer offered to you".into());
+    let entry = listed.iter().find(|s| s.id == share && !s.mine).ok_or_else(gone)?;
+    let (link, contents, current) = arrival(&client, &identity, entry)?.ok_or_else(gone)?;
+    if current != revision {
+        return Err(Error::Server("it changed since you looked; check it again".into()));
+    }
+    let accepted = edit(slot, |d| add(d, link, &contents))??;
+    settings.shares.insert(share.into(), accepted);
+    save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
+    crate::sync(slot, path)?;
     Ok(())
+}
+
+/// Turns down a pending share by giving up our place in it, so that none of our
+/// devices is offered it again. Its owner can share it anew.
+pub fn decline(slot: &Slot, path: &Path, share: &str) -> Result<(), Error> {
+    crate::sync(slot, path)?;
+    let (_, client) = account(slot, path)?;
+    let (_, me) = publish(slot, &client)?;
+    if data(slot)?.shares.iter().any(|l| l.id == share) {
+        return Err(Error::Server("it was already accepted; leave it from the shared item".into()));
+    }
+    match client.call("DELETE", &format!("/v1/shares/{share}/members/{me}"), None) {
+        // Already declined, or withdrawn by its owner.
+        Ok(_) | Err(Error::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Settings and a client for an account that can share.

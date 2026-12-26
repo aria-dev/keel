@@ -25,6 +25,8 @@ pub struct Oidc {
     client_id: String,
     /// If set, only members of this group may sync.
     group: Option<String>,
+    /// If set, sharing is only for accounts with `email_verified`.
+    verified_email: bool,
     /// Only ever locked briefly, so known keys work while a download is stuck.
     keys: Arc<RwLock<Option<JwkSet>>>,
     /// Held during a download, so only one runs at a time.
@@ -45,6 +47,9 @@ struct Claims {
     preferred_username: Option<String>,
     name: Option<String>,
     email: Option<String>,
+    /// Not typed: some providers send "true", and another type must not fail
+    /// the whole sign-in.
+    email_verified: Option<serde_json::Value>,
     #[serde(default)]
     groups: Vec<String>,
 }
@@ -54,8 +59,9 @@ pub(crate) struct Account {
     pub name: String,
     /// The person's full name if the token has one, else `name`.
     pub display_name: String,
-    /// Taken as the provider states it; `email_verified` is not checked.
+    /// Taken as the provider states it.
     pub email: Option<String>,
+    pub email_verified: bool,
 }
 
 pub(crate) enum Refused {
@@ -77,11 +83,22 @@ impl Oidc {
             issuer,
             client_id,
             group,
+            verified_email: false,
             keys: Arc::default(),
             fetch: Arc::default(),
             fetch_timeout: FETCH_TIMEOUT,
             retry_after: RETRY_AFTER,
         })
+    }
+
+    /// Keeps sharing to accounts whose email the provider says it has verified.
+    pub fn require_verified_email(mut self, required: bool) -> Self {
+        self.verified_email = required;
+        self
+    }
+
+    pub(crate) fn requires_verified_email(&self) -> bool {
+        self.verified_email
     }
 
     pub(crate) fn issuer(&self) -> &str {
@@ -110,6 +127,7 @@ impl Oidc {
         Ok(Account {
             display_name: claims.name.filter(|n| !n.is_empty()).unwrap_or_else(|| name.clone()),
             email: claims.email.filter(|e| !e.is_empty()),
+            email_verified: claims.email_verified.is_some_and(|v| v == true || v == "true"),
             name,
             subject: claims.sub,
         })

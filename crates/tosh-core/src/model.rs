@@ -1,5 +1,6 @@
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{Error, Identity, Link, Result, crypto};
 
@@ -86,6 +87,22 @@ pub enum Auth {
     Auto,
 }
 
+impl Zeroize for Auth {
+    fn zeroize(&mut self) {
+        if let Auth::Password { password } = self {
+            password.zeroize();
+        }
+    }
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Auth {}
+
 /// A host's settings once group defaults are applied.
 pub struct Effective {
     /// Empty if neither the host nor its groups set one.
@@ -104,7 +121,26 @@ pub struct SshKey {
     pub private_key: String,
     pub passphrase: Option<String>,
     pub public_key: String,
+    /// The shares from other people this key arrived through. Empty for a key
+    /// of our own, or one saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin: Vec<String>,
 }
+
+impl Zeroize for SshKey {
+    fn zeroize(&mut self) {
+        self.private_key.zeroize();
+        self.passphrase.zeroize();
+    }
+}
+
+impl Drop for SshKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SshKey {}
 
 /// A saved command, usable in any session.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

@@ -5,14 +5,14 @@
 //! between members; the key reaches each of them sealed to their public key,
 //! so the server can read neither.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
 use data_encoding::{BASE64, HEXUPPER};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{self, Key, Sealed};
 use crate::vault::decode_data;
@@ -24,7 +24,21 @@ pub struct Identity {
     secret: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+impl Zeroize for Identity {
+    fn zeroize(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Identity {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Root {
     Folder,
@@ -44,14 +58,30 @@ pub struct Link {
     key: String,
 }
 
+impl Zeroize for Link {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Link {}
+
 fn bytes32(text: &str) -> Result<[u8; 32]> {
-    crypto::decode(text)?.try_into().map_err(|_| Error::Corrupt)
+    // Often a secret key, so the working copy is wiped.
+    let bytes = Zeroizing::new(crypto::decode(text)?);
+    bytes.as_slice().try_into().map_err(|_| Error::Corrupt)
 }
 
 impl Identity {
     pub fn generate() -> Self {
         Self {
-            secret: BASE64.encode(&crypto::random::<32>()),
+            secret: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
         }
     }
 
@@ -81,7 +111,7 @@ impl Link {
             owner,
             mine: true,
             editor: true,
-            key: BASE64.encode(&crypto::random::<32>()),
+            key: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
         }
     }
 
@@ -95,10 +125,12 @@ impl Link {
         editor: bool,
         doc: &str,
     ) -> Result<Option<(Self, Data)>> {
-        let key = identity
-            .secret_key()?
-            .unseal(&crypto::decode(sealed_key)?)
-            .map_err(|_| Error::WrongSecret)?;
+        let key = Zeroizing::new(
+            identity
+                .secret_key()?
+                .unseal(&crypto::decode(sealed_key)?)
+                .map_err(|_| Error::WrongSecret)?,
+        );
         let mut link = Self {
             id,
             kind: Root::Host,
@@ -246,13 +278,52 @@ impl Data {
                 }
             }
         }
-        let used = |id: &str| {
-            let auths = part.hosts.iter().map(|h| &h.auth);
-            auths
-                .chain(part.folders.iter().filter_map(|f| f.auth.as_ref()))
-                .any(|a| matches!(a, Auth::Key { key_id } if key_id == id))
+        part.keys = keys_used(&part, &[self]);
+        part
+    }
+
+    /// What this vault may send back to a share: `extract`, but a member's own
+    /// keys and passwords stay with them. A key counts as the share's if it
+    /// arrived through it or the share already carries it, a password only if
+    /// the share has it on the same item, in `base` (as last agreed) or
+    /// `theirs` (as it is now). An item using any other keeps the sign-in the
+    /// share has for it, or the automatic one.
+    pub fn publishable(&self, link: &Link, base: Option<&Data>, theirs: &Data) -> Data {
+        let mut part = self.extract(link);
+        if link.mine {
+            return part;
+        }
+        let shared: Vec<&Data> = base.into_iter().chain([theirs]).collect();
+        let own: HashSet<&str> = self
+            .keys
+            .iter()
+            .filter(|k| !k.origin.contains(&link.id))
+            .filter(|k| !shared.iter().any(|d| d.keys.iter().any(|c| c.id == k.id)))
+            .map(|k| k.id.as_str())
+            .collect();
+        // `agreed` is what the share has on the same item.
+        let is_own = |auth: &Auth, agreed: &[&Auth]| match auth {
+            Auth::Key { key_id } => own.contains(key_id.as_str()),
+            Auth::Password { .. } => !agreed.contains(&auth),
+            Auth::Inherit | Auth::Auto => false,
         };
-        part.keys = self.keys.iter().filter(|k| used(&k.id)).cloned().collect();
+        for host in &mut part.hosts {
+            let found = shared.iter().filter_map(|d| d.hosts.iter().find(|h| h.id == host.id));
+            let agreed: Vec<&Auth> = found.map(|h| &h.auth).collect();
+            if is_own(&host.auth, &agreed) {
+                host.auth = agreed.first().map_or(Auth::Auto, |a| (*a).clone());
+            }
+        }
+        for folder in &mut part.folders {
+            let found = shared.iter().filter_map(|d| d.folders.iter().find(|f| f.id == folder.id));
+            let before: Vec<Option<&Auth>> = found.map(|f| f.auth.as_ref()).collect();
+            let agreed: Vec<&Auth> = before.iter().copied().flatten().collect();
+            if folder.auth.as_ref().is_some_and(|a| is_own(a, &agreed)) {
+                folder.auth = before.first().and_then(|a| a.cloned());
+            }
+        }
+        let sources: Vec<&Data> = [self].into_iter().chain(shared).collect();
+        part.keys = keys_used(&part, &sources);
         part
     }
 
@@ -332,6 +403,8 @@ impl Data {
         part.hosts.retain(|h| !host_outside(&h.id));
         part.keys
             .retain(|k| before.keys.iter().any(|b| b.id == k.id) || !self.claims_key(k));
+        // Where a key came from is for us to record, not for the sender to say.
+        part.keys.iter_mut().for_each(|k| k.origin.clear());
         let folders: Vec<String> = part.folders.iter().map(|f| f.id.clone()).collect();
         let keys: Vec<String> = part.keys.iter().map(|k| k.id.clone()).collect();
         let inside = |id: &Option<String>| id.as_ref().is_some_and(|id| folders.contains(id));
@@ -372,6 +445,12 @@ impl Data {
             }
             let mut folder = folder.clone();
             folder.project_id.clone_from(&project);
+            if !link.mine
+                && let Some(own) = self.folders.iter().find(|f| f.id == folder.id)
+                && before.folders.iter().any(|b| b.id == folder.id && b.auth == folder.auth && b.auth != own.auth)
+            {
+                folder.auth.clone_from(&own.auth);
+            }
             if folder.id == link.root {
                 folder.parent_id.clone_from(&above);
                 let shared = before.folders.iter().find(|f| f.id == folder.id).and_then(|f| f.auth.as_ref());
@@ -390,6 +469,13 @@ impl Data {
             }
             let mut host = host.clone();
             host.project_id.clone_from(&project);
+            // A member's own key stays in place until the sharer changes the sign-in.
+            if !link.mine
+                && let Some(own) = self.hosts.iter().find(|h| h.id == host.id)
+                && before.hosts.iter().any(|b| b.id == host.id && b.auth == host.auth && b.auth != own.auth)
+            {
+                host.auth = own.auth.clone();
+            }
             if host.id == link.root {
                 host.folder_id.clone_from(&above);
                 let shared = before.hosts.iter().find(|h| h.id == host.id).map(|h| &h.auth);
@@ -401,8 +487,20 @@ impl Data {
         }
         // Keys are never edited, so one already here is never replaced.
         for key in &after.keys {
-            if !self.keys.iter().any(|k| k.id == key.id) {
-                self.keys.push(key.clone());
+            match self.keys.iter_mut().find(|k| k.id == key.id) {
+                None => {
+                    let mut key = key.clone();
+                    if !link.mine {
+                        key.origin = vec![link.id.clone()];
+                    }
+                    self.keys.push(key);
+                }
+                // A key we hold with no record stays unrecorded: it may be our own.
+                Some(held) => {
+                    if !link.mine && !held.origin.is_empty() && !held.origin.contains(&link.id) {
+                        held.origin.push(link.id.clone());
+                    }
+                }
             }
         }
 
@@ -417,10 +515,12 @@ impl Data {
                 self.delete_folder(&folder.id);
             }
         }
-        // The owner's keys are their own: a member cannot get one deleted.
+        // The owner's keys are their own: a member cannot get one deleted. Nor
+        // does a member lose a key that did not arrive with this share.
         if !link.mine {
             for key in &before.keys {
-                if !after.keys.iter().any(|k| k.id == key.id) {
+                let arrived = |k: &SshKey| k.id == key.id && k.origin.contains(&link.id);
+                if !after.keys.iter().any(|k| k.id == key.id) && self.keys.iter().any(arrived) {
                     // Fails, rightly, if something else still uses the key.
                     let _ = self.delete_key(&key.id);
                 }
@@ -447,6 +547,28 @@ impl Data {
     }
 }
 
+/// The keys that `part`'s hosts and groups sign in with, taken from the first
+/// of `sources` to have each. Where they came from is not passed on.
+fn keys_used(part: &Data, sources: &[&Data]) -> Vec<SshKey> {
+    let auths = part.hosts.iter().map(|h| &h.auth);
+    let used: HashSet<&str> = auths
+        .chain(part.folders.iter().filter_map(|f| f.auth.as_ref()))
+        .filter_map(|a| match a {
+            Auth::Key { key_id } => Some(key_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut keys: Vec<SshKey> = Vec::new();
+    for key in sources.iter().flat_map(|d| &d.keys) {
+        if used.contains(key.id.as_str()) && !keys.iter().any(|k| k.id == key.id) {
+            let mut key = key.clone();
+            key.origin.clear();
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// Puts the items named in `order` into that order, within the places they
 /// already occupy.
 fn reorder<T>(items: &mut [T], order: &[T], id: impl Fn(&T) -> &String) {
@@ -457,5 +579,40 @@ fn reorder<T>(items: &mut [T], order: &[T], id: impl Fn(&T) -> &String) {
         if let Some(&next) = places[at..].iter().min_by_key(|&&i| rank(&items[i])) {
             items.swap(place, next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_can_be_wiped_and_are_stored_as_before() {
+        fn check<T: Serialize + Zeroize + ZeroizeOnDrop>(mut item: T, stored: &str, wiped: &str) {
+            assert_eq!(serde_json::to_string(&item).unwrap(), stored);
+            item.zeroize();
+            assert_eq!(serde_json::to_string(&item).unwrap(), wiped);
+        }
+        check(
+            Auth::Password { password: "p".into() },
+            r#"{"kind":"password","password":"p"}"#,
+            r#"{"kind":"password","password":""}"#,
+        );
+        check(
+            SshKey {
+                id: "i".into(),
+                name: "n".into(),
+                private_key: "s".into(),
+                passphrase: Some("p".into()),
+                public_key: "q".into(),
+                origin: Vec::new(),
+            },
+            r#"{"id":"i","name":"n","private_key":"s","passphrase":"p","public_key":"q"}"#,
+            r#"{"id":"i","name":"n","private_key":"","passphrase":null,"public_key":"q"}"#,
+        );
+        check(Identity { secret: "s".into() }, r#"{"secret":"s"}"#, r#"{"secret":""}"#);
+        let mut link = Link::new("i".into(), Root::Host, "r".into(), "o".into());
+        link.zeroize();
+        assert!(link.key.is_empty());
     }
 }

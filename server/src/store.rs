@@ -33,6 +33,10 @@ pub(crate) struct Profile {
     pub public_key: String,
     pub email: String,
     pub name: String,
+    /// Whether the provider had verified `email` when this was published.
+    /// Profiles from before this was recorded count as not.
+    #[serde(default)]
+    pub email_verified: bool,
 }
 
 /// Who may see a share.
@@ -56,6 +60,19 @@ pub(crate) struct Member {
 pub(crate) struct Document {
     pub revision: u64,
     pub doc: String,
+}
+
+/// What may be removed to make room, first to last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Spare {
+    /// Old versions of the share being written, so that whoever writes one share
+    /// uses up its own history before anything else.
+    Written,
+    Deleted,
+    /// Old versions of the owner's other shares.
+    Other,
+    /// The newest version of a live share which differs from its document.
+    LastBefore,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,15 +272,23 @@ impl Store {
     }
 
     /// Makes room for `need` more bytes of documents belonging to `owner`, who
-    /// may use `cap`. Deleted shares go first, then old versions, oldest first.
-    /// `false` if the current documents alone leave no room; nothing is removed
-    /// then. `replacing` is the share whose document is about to be overwritten.
-    /// A replacement no larger than that document (`need` is twice its size) is
-    /// always let in, so that an owner already over `cap` can still shrink.
+    /// may use `cap`. In the order of `Spare`, oldest first within each, files
+    /// are removed until the rest fits. `false` if the current documents alone
+    /// leave no room; nothing is removed then. `replacing` is the share whose
+    /// document is about to be overwritten. A replacement no larger than that
+    /// document (`need` is twice its size) is always let in, so that an owner
+    /// already over `cap` can still shrink.
+    ///
+    /// The version of each live share to go back to is kept even over `cap`,
+    /// up to `cap` bytes of such versions.
     pub(crate) fn make_room(&self, owner: &str, replacing: Option<&str>, need: u64, cap: u64) -> io::Result<bool> {
+        // Its history copy may have gone while another share was written.
+        if let Some(id) = replacing {
+            self.keep_version(id)?;
+        }
         let mut kept = need;
         let mut grows = true;
-        // (is a live share's history, when written, size, file)
+        // (when to go, when written, size, file)
         let mut spare = Vec::new();
         for (folder, live) in [("deleted-shares", false), ("shares", true)] {
             for (id, share) in self.shares_in(folder)? {
@@ -271,30 +296,40 @@ impl Store {
                     continue;
                 }
                 let dir = self.0.join(folder).join(&id);
-                let mut add = |path: PathBuf| -> io::Result<()> {
-                    if let Some((size, written)) = size_of(&path)? {
-                        spare.push((live, written, size, path));
+                let written = replacing == Some(id.as_str());
+                let mut add = |class: Spare, path: PathBuf| -> io::Result<()> {
+                    if let Some((size, at)) = size_of(&path)? {
+                        spare.push((class, at, size, path));
                     }
                     Ok(())
                 };
                 if !live {
-                    add(dir.join("doc.json"))?;
-                } else {
-                    let size = size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
-                    if replacing == Some(id.as_str()) {
-                        grows = need / 2 > size;
-                    } else {
-                        kept += size;
-                    }
+                    add(Spare::Deleted, dir.join("doc.json"))?;
+                    continue;
                 }
-                match fs::read_dir(dir.join("history")) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            add(entry?.path())?;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                let size = size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
+                if written {
+                    grows = need / 2 > size;
+                } else {
+                    kept += size;
+                }
+                let current = revision_of(&dir.join("doc.json"))?.unwrap_or(0);
+                let versions = versions(&dir.join("history"))?;
+                // What the share held before its latest change. For the one
+                // being written that change is this one, so it is the current
+                // document.
+                let back = versions
+                    .iter()
+                    .map(|(revision, _)| *revision)
+                    .filter(|r| *r < current || (written && *r == current))
+                    .max();
+                for (revision, path) in versions {
+                    let class = match () {
+                        () if back == Some(revision) => Spare::LastBefore,
+                        () if written => Spare::Written,
+                        () => Spare::Other,
+                    };
+                    add(class, path)?;
                 }
             }
         }
@@ -302,20 +337,50 @@ impl Store {
             return Ok(false);
         }
         let mut total = kept + spare.iter().map(|(_, _, size, _)| size).sum::<u64>();
+        let mut last: u64 = spare
+            .iter()
+            .filter(|(class, ..)| *class == Spare::LastBefore)
+            .map(|(_, _, size, _)| size)
+            .sum();
         spare.sort();
-        for (_, _, size, path) in spare {
+        for (class, _, size, path) in spare {
             if total <= cap {
                 break;
+            }
+            if class == Spare::LastBefore {
+                if last <= cap {
+                    break;
+                }
+                last -= size;
             }
             fs::remove_file(&path)?;
             total -= size;
             // With its document gone, a deleted share needs no record of who
             // owned it. The folder stays, so that the id is never used again.
-            if path.parent().and_then(Path::parent) == Some(&*self.0.join("deleted-shares")) {
+            if class == Spare::Deleted {
                 fs::remove_file(path.with_file_name("share.json"))?;
             }
         }
         Ok(true)
+    }
+
+    /// Puts the document of share `id` among its versions if it is not there,
+    /// so that replacing the document does not lose it.
+    fn keep_version(&self, id: &str) -> io::Result<()> {
+        let Some(revision) = self.document_revision(id)? else {
+            return Ok(());
+        };
+        let document = self.share_dir(id).join("doc.json");
+        let history = self.share_dir(id).join("history");
+        private_dir(&history)?;
+        let version = history.join(format!("{revision}.json"));
+        // A link takes no space, and documents are replaced, never changed.
+        match fs::hard_link(&document, &version) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            // Not every file system has links.
+            Err(_) => replace(&version, &fs::read(document)?),
+        }
     }
 
     fn share_dir(&self, id: &str) -> PathBuf {
@@ -405,6 +470,25 @@ fn revision_of(path: &Path) -> io::Result<Option<u64>> {
         // Laid out some other way, say edited by hand.
         None => Ok(read_json::<Only>(path)?.map(|o| o.revision)),
     }
+}
+
+/// The files in `history`, by the revision they hold.
+fn versions(history: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let entries = match fs::read_dir(history) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        // Anything else is left over from an interrupted write.
+        let stem = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok());
+        if let Some(revision) = stem.filter(|_| path.extension().is_some_and(|e| e == "json")) {
+            found.push((revision, path));
+        }
+    }
+    Ok(found)
 }
 
 /// Writes `file` in `dir` and keeps a copy among the last versions in `history/`.
@@ -533,6 +617,83 @@ mod tests {
         assert!(!fits(Some("one"), size + 1));
         assert!(fits(Some("one"), size));
         assert!(fits(Some("one"), 10));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Saves revisions 2 to `last` of share `id`.
+    fn change(store: &Store, id: &str, last: u64, length: usize) {
+        for revision in 2..=last {
+            let doc = Document {
+                revision,
+                doc: "x".repeat(length),
+            };
+            store.save_document(id, &doc).unwrap();
+        }
+    }
+
+    fn history(dir: &Path, id: &str) -> Vec<u64> {
+        let found = versions(&dir.join("shares").join(id).join("history")).unwrap();
+        let mut found: Vec<u64> = found.into_iter().map(|(revision, _)| revision).collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn writing_one_share_uses_up_its_own_history_first() {
+        let (dir, store) = scratch("own");
+        add(&store, "quiet", "me", 1000);
+        change(&store, "quiet", 4, 1000);
+        add(&store, "busy", "me", 1000);
+        change(&store, "busy", 8, 1000);
+        add(&store, "gone", "me", 1000);
+        store.delete_share("gone").unwrap();
+
+        // Short by about three versions.
+        assert!(store.make_room("me", Some("busy"), 2000, 12_000).unwrap());
+        assert_eq!(history(&dir, "quiet"), [1, 2, 3, 4]);
+        assert!(history(&dir, "busy").len() < 8);
+        assert!(history(&dir, "busy").contains(&8));
+        assert!(dir.join("deleted-shares/gone/doc.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn going_back_a_version_stays_possible_over_the_cap() {
+        let (dir, store) = scratch("back");
+        for id in ["one", "two"] {
+            add(&store, id, "me", 1000);
+            change(&store, id, 3, 1000);
+        }
+        // Both current documents fit, with no room for any history.
+        assert!(store.make_room("me", Some("one"), 2000, 3500).unwrap());
+        assert_eq!(history(&dir, "one"), [3]);
+        assert_eq!(history(&dir, "two"), [2]);
+
+        // Over the cap already: shrinking removes no more.
+        assert!(store.make_room("me", Some("one"), 20, 2500).unwrap());
+        assert_eq!((history(&dir, "one"), history(&dir, "two")), (vec![3], vec![2]));
+        assert!(store.make_room("me", Some("one"), 20, 1500).unwrap());
+        // But they may not take more than the cap between them: the older goes.
+        assert_eq!(history(&dir, "one"), [0u64; 0]);
+        assert_eq!(history(&dir, "two"), [2]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_document_whose_version_was_removed_is_kept_when_replaced() {
+        let (dir, store) = scratch("unchanged");
+        add(&store, "still", "me", 1000);
+        add(&store, "busy", "me", 1000);
+        change(&store, "busy", 3, 1000);
+
+        // Writing the other share takes the only version of this one.
+        assert!(store.make_room("me", Some("busy"), 2000, 3500).unwrap());
+        assert_eq!(history(&dir, "still"), [0u64; 0]);
+        assert!(store.make_room("me", Some("still"), 2000, 3500).unwrap());
+        change(&store, "still", 2, 10);
+        let old = dir.join("shares/still/history/1.json");
+        let old: Document = read_json(&old).unwrap().expect("the old content is gone");
+        assert_eq!(old.doc, "x".repeat(1000));
         fs::remove_dir_all(dir).unwrap();
     }
 

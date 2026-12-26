@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{Auth, Data};
+use crate::{Auth, Data, SshKey};
 
 pub struct Merged {
     pub data: Data,
@@ -34,6 +34,7 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
         identity: theirs.identity.clone().or_else(|| ours.identity.clone()),
         shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
     };
+    keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);
     Merged { data, conflicts }
 }
@@ -105,6 +106,27 @@ fn list<T: Clone + PartialEq>(
         previous = Some(id);
     }
     order.iter().filter_map(|id| resolve(id)).collect()
+}
+
+/// Where a key came from only ever gains entries. A device from before it was
+/// recorded drops it on saving, which must not erase it elsewhere.
+fn keep_origins(data: &mut Data, base: &Data, ours: &Data, theirs: &Data) {
+    for key in &mut data.keys {
+        let [base, ours, theirs] = [base, ours, theirs].map(|d| d.keys.iter().find(|k| k.id == key.id));
+        // Without a recorded ancestor, a side with no record may hold it as its own.
+        let unrecorded = |side: Option<&SshKey>| side.is_some_and(|k| k.origin.is_empty());
+        if base.is_none_or(|k| k.origin.is_empty()) && (unrecorded(ours) || unrecorded(theirs)) {
+            key.origin.clear();
+            continue;
+        }
+        for side in [base, ours, theirs].into_iter().flatten() {
+            for share in &side.origin {
+                if !key.origin.contains(share) {
+                    key.origin.push(share.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Two valid changes can combine into an invalid one, such as a host added to a

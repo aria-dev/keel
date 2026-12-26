@@ -14,11 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tosh_core::{Data, Header, Vault, align_projects, merge, write_private};
+use zeroize::{Zeroize, Zeroizing};
 
 use client::Client;
 pub use client::{Activity, check_url};
 pub use oidc::{Login, Session, begin_sign_in};
-pub use share::{Member, Person, find_person, leave, members, remove_member, share};
+pub use share::{Invite, InvitedHost, Member, Person, accept, decline, find_person, leave, members, remove_member, share};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -31,7 +32,7 @@ pub enum Error {
     NeedsPassword,
     #[error("the server does not have that; it may need updating")]
     NotFound,
-    #[error("your sign-in provider did not give an email address, so sharing is unavailable")]
+    #[error("your sign-in provider did not give a verified email address, so sharing is unavailable")]
     NoEmail,
     #[error("your sign-in has expired; sign in again")]
     SignInAgain,
@@ -60,6 +61,13 @@ struct Settings {
     shares: BTreeMap<String, Data>,
 }
 
+/// The sign-in and the vault contents wipe themselves.
+impl Drop for Settings {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 #[derive(Serialize)]
 pub struct Status {
     pub server: String,
@@ -74,6 +82,8 @@ pub struct Outcome {
     /// Whether the local vault changed.
     pub changed: bool,
     pub conflicts: usize,
+    /// Shares waiting for the user to accept or decline them.
+    pub pending: Vec<Invite>,
     /// Shares that could not be brought up to date, and why.
     pub problems: Vec<String>,
     /// Those of them on shares in the vault, where changes may not have been sent.
@@ -102,6 +112,7 @@ fn load(vault: &Vault, path: &Path) -> Result<Settings, Error> {
 
 fn save(vault: &Vault, path: &Path, settings: &Settings) -> Result<(), Error> {
     let plain = serde_json::to_vec(settings).map_err(|_| Error::Vault(tosh_core::Error::Corrupt))?;
+    let plain = Zeroizing::new(plain);
     write_private(path, vault.seal_local(&plain)?.as_bytes())?;
     Ok(())
 }
@@ -113,8 +124,8 @@ fn settings(slot: &Slot, path: &Path) -> Result<Settings, Error> {
 pub fn status(slot: &Slot, path: &Path) -> Result<Option<Status>, Error> {
     match settings(slot, path) {
         Ok(s) => Ok(Some(Status {
-            server: s.server,
-            account: s.session.map(|s| s.name),
+            server: s.server.clone(),
+            account: s.session.as_ref().map(|s| s.name.clone()),
             record_activity: s.record_activity,
             last_sync: s.last_sync,
         })),
@@ -314,6 +325,7 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
         match share::exchange(slot, path, &client, &mut current) {
             // What arrived, and our key, belong in the personal vault too.
             Ok(shared) => {
+                outcome.pending = shared.pending;
                 outcome.problems = shared.problems;
                 outcome.unsynced = shared.unsynced;
                 if shared.changed {
@@ -322,8 +334,17 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
                     outcome.changed = true;
                 }
             }
-            // A server from before sharing, or a provider without emails.
-            Err(Error::NotFound | Error::NoEmail) => {}
+            // A server from before sharing.
+            Err(Error::NotFound) => {}
+            // Harmless with nothing shared. Otherwise changes may be unsent,
+            // and signing out must not take them for saved.
+            Err(error @ Error::NoEmail) => {
+                if lock(slot).as_ref().is_some_and(|v| !v.data().shares.is_empty()) {
+                    let problem = format!("Shares were not synced: {error}.");
+                    outcome.problems.push(problem.clone());
+                    outcome.unsynced.push(problem);
+                }
+            }
             Err(error) => return Err(error),
         }
     }

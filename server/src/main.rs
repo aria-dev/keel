@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use tosh_server::{Oidc, Store, router};
+use tosh_server::{Oidc, Store, router, serve};
 
 const USAGE: &str = "usage:
   tosh-server serve <address:port>   run the server (bind to a private address)
@@ -12,7 +12,8 @@ const USAGE: &str = "usage:
 
 The data directory is $TOSH_SERVER_DATA, or /var/lib/tosh-server.
 To allow sign-in through an OIDC provider, set TOSH_OIDC_ISSUER and
-TOSH_OIDC_CLIENT_ID; TOSH_OIDC_GROUP limits it to one group.";
+TOSH_OIDC_CLIENT_ID; TOSH_OIDC_GROUP limits it to one group.
+TOSH_OIDC_REQUIRE_VERIFIED_EMAIL=true allows sharing only with a verified email.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -37,7 +38,7 @@ async fn run(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let stop = stop_signal()?;
             println!("listening on {}", listener.local_addr()?);
-            axum::serve(listener, app).with_graceful_shutdown(stop).await?;
+            serve(listener, app, stop).await;
         }
         ["add-user", name] => {
             let token = Store::new(dir)?.add_user(name)?;
@@ -73,8 +74,17 @@ fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
 
 fn oidc() -> Result<Option<Oidc>, String> {
     let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    // A mistyped value must not quietly leave the check off.
+    let verified = match set("TOSH_OIDC_REQUIRE_VERIFIED_EMAIL").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err("TOSH_OIDC_REQUIRE_VERIFIED_EMAIL must be true or false".into()),
+    };
     match (set("TOSH_OIDC_ISSUER"), set("TOSH_OIDC_CLIENT_ID")) {
-        (Some(issuer), Some(client_id)) => Oidc::new(issuer, client_id, set("TOSH_OIDC_GROUP")).map(Some),
+        (Some(issuer), Some(client_id)) => {
+            let oidc = Oidc::new(issuer, client_id, set("TOSH_OIDC_GROUP"))?;
+            Ok(Some(oidc.require_verified_email(verified)))
+        }
         (None, None) => Ok(None),
         _ => Err("set both TOSH_OIDC_ISSUER and TOSH_OIDC_CLIENT_ID, or neither".into()),
     }

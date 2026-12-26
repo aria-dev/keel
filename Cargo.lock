@@ -4827,6 +4827,8 @@ dependencies = [
  "axum",
  "data-encoding",
  "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "rand",
  "rsa",
@@ -4883,6 +4885,7 @@ dependencies = [
  "tosh-core",
  "tosh-server",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

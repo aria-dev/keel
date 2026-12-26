@@ -36,6 +36,7 @@ fn owner() -> Data {
         private_key: format!("private-{id}"),
         passphrase: None,
         public_key: id.into(),
+        origin: Vec::new(),
     };
     Data {
         projects: vec![Project {
@@ -447,4 +448,206 @@ fn moving_between_received_groups_is_only_sealed_when_the_sharer_differs() {
         assert!(moved.auth == if same_sharer { Auth::Inherit } else { Auth::Auto });
         std::fs::remove_file(path).unwrap();
     }
+}
+
+fn own_key(id: &str) -> SshKey {
+    SshKey {
+        id: id.into(),
+        name: id.into(),
+        private_key: format!("private-{id}"),
+        passphrase: None,
+        public_key: id.into(),
+        origin: Vec::new(),
+    }
+}
+
+fn key_auth(id: &str) -> Auth {
+    Auth::Key { key_id: id.into() }
+}
+
+fn holds(data: &Data, id: &str) -> bool {
+    data.keys.iter().any(|k| k.id == id)
+}
+
+/// A member who received the group "shared", whose hosts sign in with "k".
+fn holder() -> (Data, Link, Data) {
+    let link = received(Root::Folder, "shared");
+    let shared = owner().extract(&link_mine());
+    let mut member = Data::default();
+    member.apply_share(&link, &Data::default(), &shared, "p");
+    member.shares.push(link.clone());
+    (member, link, shared)
+}
+
+fn link_mine() -> Link {
+    link(Root::Folder, "shared")
+}
+
+/// What `sync` does with an update, returning what would be uploaded.
+fn update_from(member: &mut Data, link: &Link, base: &Data, theirs: &Data) -> Data {
+    let ours = member.publishable(link, Some(base), theirs);
+    let merged = tosh_core::merge(base, &ours, theirs).data;
+    member.apply_share(link, &ours, &merged, "");
+    merged
+}
+
+#[test]
+fn a_members_own_key_is_never_uploaded_or_deleted() {
+    let (mut member, link, shared) = holder();
+    member.keys.push(own_key("mine"));
+    member.hosts[0].auth = key_auth("mine");
+    let mut added = host("new", Some("shared"));
+    added.auth = key_auth("mine");
+    member.upsert_host(added);
+
+    let sent = update_from(&mut member, &link, &shared, &shared);
+    assert!(!holds(&sent, "mine"));
+    assert!(!serde_json::to_string(&sent).unwrap().contains("mine"));
+    // The host keeps the share's sign-in there; a new one has the automatic one.
+    let auth = |data: &Data, id: &str| data.hosts.iter().find(|h| h.id == id).unwrap().auth.clone();
+    assert!(auth(&sent, "a") == Auth::Inherit && auth(&sent, "new") == Auth::Auto);
+    assert!(auth(&member, "a") == key_auth("mine") && auth(&member, "new") == key_auth("mine"));
+
+    // The sharer edits the host without touching its sign-in.
+    let mut renamed = sent.clone();
+    renamed.hosts.iter_mut().find(|h| h.id == "a").unwrap().label = "renamed".into();
+    update_from(&mut member, &link, &sent, &renamed);
+    assert!(auth(&member, "a") == key_auth("mine"));
+    assert!(member.hosts.iter().any(|h| h.label == "renamed"));
+
+    // The sharer changes the sign-in, which applies, but our key stays.
+    let mut changed = renamed.clone();
+    changed.hosts.iter_mut().find(|h| h.id == "a").unwrap().auth = Auth::Auto;
+    update_from(&mut member, &link, &renamed, &changed);
+    assert!(auth(&member, "a") == Auth::Auto && holds(&member, "mine"));
+
+    // And the share ends.
+    let held = member.extract(&link);
+    member.apply_share(&link, &held, &Data::default(), "");
+    assert!(holds(&member, "mine"));
+}
+
+#[test]
+fn a_key_that_came_with_a_share_is_still_the_shares() {
+    let (mut member, link, shared) = holder();
+    assert!(member.keys[0].origin == ["s"]);
+    // Where it came from is not passed on.
+    assert!(member.extract(&link).keys[0].origin.is_empty());
+
+    // Out of use for a while, so no longer in the share, then chosen again.
+    let mut without = shared.clone();
+    without.keys.clear();
+    without.folders[0].auth = Some(Auth::Auto);
+    without.folders[0].username = "changed".into();
+    member.folders[0].auth = Some(key_auth("k"));
+    assert!(holds(&member.publishable(&link, None, &without), "k"));
+
+    // Dropped by the sharer: deleted, as before.
+    member.folders[0].auth = shared.folders[0].auth.clone();
+    let held = member.extract(&link);
+    member.apply_share(&link, &held, &without, "");
+    assert!(!holds(&member, "k"));
+}
+
+#[test]
+fn a_key_with_no_recorded_origin_is_kept_and_still_carried() {
+    let (mut member, link, shared) = holder();
+    // As a vault from before this was recorded.
+    member.keys[0].origin.clear();
+    assert!(holds(&member.publishable(&link, Some(&shared), &shared), "k"));
+    // Receiving it again does not claim it.
+    member.apply_share(&link, &shared, &shared, "");
+    assert!(member.keys[0].origin.is_empty());
+    let held = member.extract(&link);
+    member.apply_share(&link, &held, &Data::default(), "");
+    assert!(holds(&member, "k"));
+}
+
+#[test]
+fn a_sender_cannot_say_where_a_key_came_from() {
+    let link = link_mine();
+    let mut data = owner();
+    let view = data.extract(&link);
+    let mut hostile = view.clone();
+    let mut key = own_key("added");
+    key.origin = vec!["another-share".into()];
+    hostile.keys.push(key);
+    hostile.hosts[0].auth = key_auth("added");
+    data.apply_share(&link, &view, &hostile, "p");
+    assert!(data.keys.iter().all(|k| k.origin.is_empty()));
+}
+
+#[test]
+fn where_a_key_came_from_survives_a_merge_with_an_older_device() {
+    let (member, ..) = holder();
+    // An older build saves the vault without the record.
+    let mut older = member.clone();
+    older.keys[0].origin.clear();
+    for (ours, theirs) in [(&member, &older), (&older, &member)] {
+        assert!(tosh_core::merge(&member, ours, theirs).data.keys[0].origin == ["s"]);
+    }
+    // With no common copy, a side that has no record may own the key.
+    let merged = tosh_core::merge(&Data::default(), &older, &member).data;
+    assert!(merged.keys[0].origin.is_empty());
+    let merged = tosh_core::merge(&Data::default(), &Data::default(), &member).data;
+    assert!(merged.keys[0].origin == ["s"]);
+}
+
+fn password_auth(password: &str) -> Auth {
+    Auth::Password {
+        password: password.into(),
+    }
+}
+
+#[test]
+fn a_members_own_password_is_never_uploaded() {
+    let (mut member, link, shared) = holder();
+    member.hosts[0].auth = password_auth("member-secret");
+    member.folders[1].auth = Some(password_auth("member-secret"));
+    let mut added = host("new", Some("shared"));
+    added.auth = password_auth("member-secret");
+    member.upsert_host(added);
+
+    let sent = update_from(&mut member, &link, &shared, &shared);
+    assert!(!serde_json::to_string(&sent).unwrap().contains("member-secret"));
+    let auth = |data: &Data, id: &str| data.hosts.iter().find(|h| h.id == id).unwrap().auth.clone();
+    assert!(auth(&sent, "a") == Auth::Inherit && auth(&sent, "new") == Auth::Auto);
+    assert!(sent.folders[1].auth.is_none());
+    assert!(auth(&member, "a") == password_auth("member-secret"));
+    assert!(auth(&member, "new") == password_auth("member-secret"));
+    assert!(member.folders[1].auth == Some(password_auth("member-secret")));
+
+    // Still so at the next sync, and on a device with no common copy.
+    assert!(update_from(&mut member, &link, &sent, &sent) == sent);
+    let ours = member.publishable(&link, None, &sent);
+    assert!(!serde_json::to_string(&ours).unwrap().contains("member-secret"));
+
+    // The sharer changes the sign-in, which applies.
+    let mut changed = sent.clone();
+    changed.hosts.iter_mut().find(|h| h.id == "a").unwrap().auth = password_auth("rotated");
+    update_from(&mut member, &link, &sent, &changed);
+    assert!(auth(&member, "a") == password_auth("rotated"));
+}
+
+#[test]
+fn passwords_the_share_carries_are_sent_back() {
+    let (mut member, link, mut shared) = holder();
+    shared.hosts[0].auth = password_auth("owners");
+    shared.folders[0].auth = Some(password_auth("owners-group"));
+    member.apply_share(&link, &member.extract(&link), &shared, "");
+    let sent = member.publishable(&link, Some(&shared), &shared);
+    assert!(sent.hosts[0].auth == password_auth("owners"));
+    assert!(sent.folders[0].auth == Some(password_auth("owners-group")));
+
+    // An editor's replacement goes out as the share's password, not theirs.
+    member.hosts[0].auth = password_auth("member-secret");
+    let sent = member.publishable(&link, Some(&shared), &shared);
+    assert!(sent.hosts[0].auth == password_auth("owners"));
+
+    // The owner sends their own as before, changed or not.
+    let mut owner_data = owner();
+    owner_data.hosts[0].auth = password_auth("new-owner-secret");
+    let mine = link_mine();
+    let sent = owner_data.publishable(&mine, Some(&shared), &shared);
+    assert!(sent.hosts[0].auth == password_auth("new-owner-secret"));
 }
