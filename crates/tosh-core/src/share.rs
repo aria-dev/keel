@@ -283,10 +283,11 @@ impl Data {
     }
 
     /// What this vault may send back to a share: `extract`, but a member's own
-    /// keys stay with them. A key counts as the share's if it arrived through it
-    /// or the share already carries it, in `base` (as last agreed) or `theirs`
-    /// (as it is now). An item using any other key keeps the sign-in the share
-    /// has for it, or the automatic one.
+    /// keys and passwords stay with them. A key counts as the share's if it
+    /// arrived through it or the share already carries it, a password only if
+    /// the share has it on the same item, in `base` (as last agreed) or
+    /// `theirs` (as it is now). An item using any other keeps the sign-in the
+    /// share has for it, or the automatic one.
     pub fn publishable(&self, link: &Link, base: Option<&Data>, theirs: &Data) -> Data {
         let mut part = self.extract(link);
         if link.mine {
@@ -300,14 +301,26 @@ impl Data {
             .filter(|k| !shared.iter().any(|d| d.keys.iter().any(|c| c.id == k.id)))
             .map(|k| k.id.as_str())
             .collect();
-        let is_own = |auth: &Auth| matches!(auth, Auth::Key { key_id } if own.contains(key_id.as_str()));
-        for host in part.hosts.iter_mut().filter(|h| is_own(&h.auth)) {
-            let before = shared.iter().find_map(|d| d.hosts.iter().find(|h| h.id == host.id));
-            host.auth = before.map_or(Auth::Auto, |h| h.auth.clone());
+        // `agreed` is what the share has on the same item.
+        let is_own = |auth: &Auth, agreed: &[&Auth]| match auth {
+            Auth::Key { key_id } => own.contains(key_id.as_str()),
+            Auth::Password { .. } => !agreed.contains(&auth),
+            Auth::Inherit | Auth::Auto => false,
+        };
+        for host in &mut part.hosts {
+            let found = shared.iter().filter_map(|d| d.hosts.iter().find(|h| h.id == host.id));
+            let agreed: Vec<&Auth> = found.map(|h| &h.auth).collect();
+            if is_own(&host.auth, &agreed) {
+                host.auth = agreed.first().map_or(Auth::Auto, |a| (*a).clone());
+            }
         }
-        for folder in part.folders.iter_mut().filter(|f| f.auth.as_ref().is_some_and(is_own)) {
-            let before = shared.iter().find_map(|d| d.folders.iter().find(|f| f.id == folder.id));
-            folder.auth = before.and_then(|f| f.auth.clone());
+        for folder in &mut part.folders {
+            let found = shared.iter().filter_map(|d| d.folders.iter().find(|f| f.id == folder.id));
+            let before: Vec<Option<&Auth>> = found.map(|f| f.auth.as_ref()).collect();
+            let agreed: Vec<&Auth> = before.iter().copied().flatten().collect();
+            if folder.auth.as_ref().is_some_and(|a| is_own(a, &agreed)) {
+                folder.auth = before.first().and_then(|a| a.cloned());
+            }
         }
         let sources: Vec<&Data> = [self].into_iter().chain(shared).collect();
         part.keys = keys_used(&part, &sources);
