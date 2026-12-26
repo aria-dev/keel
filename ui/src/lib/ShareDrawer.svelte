@@ -85,6 +85,9 @@
 <Drawer title="Share {item.name}" {error} {action} {busy} {onclose} onsave={submit}>
   {#if theirs}
     <p class="muted">Shared by {share.owner}. You can {share.editor ? 'view, connect and edit' : 'view and connect'}.</p>
+    {#if share.editor}
+      <p class="muted">A password or key you set on a shared host stays on your devices. Ask {share.owner} to change the shared one.</p>
+    {/if}
     <button type="button" disabled={busy} onclick={leave}>Leave</button>
   {:else}
     <p class="muted">
