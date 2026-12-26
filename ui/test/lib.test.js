@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { autoLockMinutes } from '../src/lib/auto-lock.js';
 import { decodeBase64, decodeWithLoop } from '../src/lib/base64.js';
+import { ACK_STEP, acknowledger } from '../src/lib/flow.js';
 import { needsPassphrase } from '../src/lib/key-text.js';
 
 test('both decoders return every byte value', () => {
@@ -31,4 +32,24 @@ test('only a locked private key asks for a passphrase', () => {
   assert.ok(!needsPassphrase('API_TOKEN=secret'));
   assert.ok(needsPassphrase('PuTTY-User-Key-File-3: ssh-ed25519\r\nEncryption: aes256-cbc\r\n'));
   assert.ok(!needsPassphrase('PuTTY-User-Key-File-3: ssh-ed25519\r\nEncryption: none\r\n'));
+});
+
+test('output is acknowledged in steps, as a running total', () => {
+  const sent = [];
+  const flow = acknowledger();
+  flow.attach((total) => sent.push(total));
+  flow.consumed(ACK_STEP - 1);
+  assert.deepEqual(sent, []);
+  flow.consumed(1);
+  flow.consumed(3 * ACK_STEP);
+  flow.consumed(1);
+  assert.deepEqual(sent, [ACK_STEP, 4 * ACK_STEP]);
+});
+
+test('output processed before the session is known is acknowledged once it is', () => {
+  const sent = [];
+  const flow = acknowledger();
+  flow.consumed(10 * ACK_STEP);
+  flow.attach((total) => sent.push(total));
+  assert.deepEqual(sent, [10 * ACK_STEP]);
 });

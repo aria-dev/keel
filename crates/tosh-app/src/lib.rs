@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::Manager;
+use tauri::webview::PageLoadEvent;
 
 pub(crate) struct AppState {
     pub vault: Arc<vault::VaultSlot>,
@@ -29,6 +30,16 @@ pub fn run(context: tauri::Context) {
     #[cfg(target_os = "macos")]
     let builder = builder.menu(menu::build).on_menu_event(menu::on_event);
     builder
+        .on_page_load(|webview, payload| {
+            // A reloaded page has lost its terminals, so their sessions are ended.
+            // The state is not there yet when the first page starts to load.
+            if payload.event() == PageLoadEvent::Started
+                && let Some(state) = webview.try_state::<AppState>()
+            {
+                let sessions = state.sessions.clone();
+                tauri::async_runtime::spawn(async move { sessions.close_all().await });
+            }
+        })
         .setup(|app| {
             let dir = data_dir(app.handle())?;
             std::fs::create_dir_all(&dir)?;
@@ -67,6 +78,7 @@ pub fn run(context: tauri::Context) {
             vault::forget_host_key,
             sessions::ssh_connect,
             sessions::ssh_write,
+            sessions::ssh_ack,
             sessions::ssh_resize,
             sessions::ssh_close,
             sync::sync_status,

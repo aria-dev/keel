@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const HISTORY: u64 = 20;
+/// Disk for one vault's versions. Fewer than `HISTORY` are kept of a large one.
+const VAULT_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const ACCOUNT: &str = "oidc-";
 
@@ -158,6 +160,10 @@ impl Store {
         };
         let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
         save_version(&self.dir(user), "vault.json", next.revision, &bytes)?;
+        // The vault is saved by now, so failing to tidy must not report otherwise.
+        if let Err(e) = trim_history(&self.dir(user).join("history"), next.revision, VAULT_HISTORY_BYTES) {
+            eprintln!("could not trim vault history: {e}");
+        }
         Ok(Some(next.revision))
     }
 
@@ -293,8 +299,13 @@ impl Store {
             if total <= cap {
                 break;
             }
-            fs::remove_file(path)?;
+            fs::remove_file(&path)?;
             total -= size;
+            // With its document gone, a deleted share needs no record of who
+            // owned it. The folder stays, so that the id is never used again.
+            if path.parent().and_then(Path::parent) == Some(&*self.0.join("deleted-shares")) {
+                fs::remove_file(path.with_file_name("share.json"))?;
+            }
         }
         Ok(true)
     }
@@ -401,6 +412,23 @@ fn save_version(dir: &Path, file: &str, revision: u64, bytes: &[u8]) -> io::Resu
     Ok(())
 }
 
+/// Removes versions before `current`, keeping the newest that fit in `cap` bytes
+/// along with it. The current one is kept whatever its size.
+fn trim_history(history: &Path, current: u64, cap: u64) -> io::Result<()> {
+    let version = |revision: u64| history.join(format!("{revision}.json"));
+    let mut total = size_of(&version(current))?.map_or(0, |(size, _)| size);
+    for revision in (current.saturating_sub(HISTORY - 1)..current).rev() {
+        let Some((size, _)) = size_of(&version(revision))? else {
+            continue;
+        };
+        total = total.saturating_add(size);
+        if total > cap {
+            fs::remove_file(version(revision))?;
+        }
+    }
+    Ok(())
+}
+
 fn private() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.create(true);
@@ -473,12 +501,32 @@ mod tests {
         assert!(deleted.exists() && history.exists());
         assert!(store.make_room("me", None, 100, 2500).unwrap());
         assert!(!deleted.exists() && history.exists());
+        // Its record goes with it, but the id stays taken.
+        assert!(!deleted.with_file_name("share.json").exists());
+        assert!(store.share_taken("old").unwrap());
         assert!(store.make_room("me", None, 100, 1500).unwrap());
         assert!(!history.exists() && dir.join("shares/live/doc.json").exists());
         // The document being replaced does not count.
         assert!(store.make_room("me", Some("live"), 1400, 1500).unwrap());
         assert!(dir.join("shares/theirs/history/1.json").exists());
         assert!(store.share_taken("old").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_vault_versions_are_dropped_by_size_but_never_the_current_one() {
+        let (dir, store) = scratch("history");
+        for base in 0..5 {
+            store.save("me", base, "x".repeat(1000)).unwrap().unwrap();
+        }
+        let history = dir.join("users/me/history");
+        let kept = || (1..=5).filter(|r| history.join(format!("{r}.json")).exists()).collect::<Vec<u64>>();
+        assert_eq!(kept(), [1, 2, 3, 4, 5]);
+        trim_history(&history, 5, 3500).unwrap();
+        assert_eq!(kept(), [3, 4, 5]);
+        trim_history(&history, 5, 10).unwrap();
+        assert_eq!(kept(), [5]);
+        assert_eq!(store.load("me").unwrap().revision, 5);
         fs::remove_dir_all(dir).unwrap();
     }
 

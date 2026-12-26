@@ -8,8 +8,8 @@ use data_encoding::BASE64;
 use serde::Serialize;
 use tauri::State;
 use tauri::ipc::Channel;
-use tokio::sync::{Mutex, mpsc};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 use tosh_core::{Auth, Error, new_id};
 use tosh_ssh::{Credential, Event, Session, Target};
 
@@ -21,9 +21,19 @@ const BATCH_LIMIT: usize = 64 * 1024;
 /// The closest two events come while a batch is still filling. Output after a
 /// quiet spell, such as the echo of a keystroke, is sent at once.
 const BATCH_WINDOW: Duration = Duration::from_millis(8);
+/// No more output is read while the webview has this much left to process.
+/// Must exceed the step in which the UI acknowledges (`ui/src/lib/flow.js`),
+/// or output that was consumed could hold the session paused.
+const HIGH_WATER: u64 = 512 * 1024;
+/// How long a paused session waits for progress before letting one batch
+/// through, so that a lost acknowledgement cannot stop it for good.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// A session, and the output bytes the webview has processed.
+type Open<S> = (S, watch::Sender<u64>);
 
 /// The open sessions by id. Generic only so that tests need no connection.
-pub(crate) struct Sessions<S = Session>(Arc<Mutex<HashMap<String, S>>>);
+pub(crate) struct Sessions<S = Session>(Arc<Mutex<HashMap<String, Open<S>>>>);
 
 impl<S> Default for Sessions<S> {
     fn default() -> Self {
@@ -38,22 +48,43 @@ impl<S> Clone for Sessions<S> {
 }
 
 impl<S: Clone> Sessions<S> {
-    async fn insert(&self, id: String, session: S) {
-        self.0.lock().await.insert(id, session);
+    async fn insert(&self, id: String, session: S) -> watch::Receiver<u64> {
+        let (acked, receiver) = watch::channel(0);
+        self.0.lock().await.insert(id, (session, acked));
+        receiver
     }
 
     async fn get(&self, id: &str) -> Option<S> {
-        self.0.lock().await.get(id).cloned()
+        self.0.lock().await.get(id).map(|(session, _)| session.clone())
     }
 
+    /// `consumed` counts from the start of the session, so a later
+    /// acknowledgement makes up for one that was lost or arrived out of order.
+    async fn acknowledge(&self, id: &str, consumed: u64) {
+        if let Some((_, acked)) = self.0.lock().await.get(id) {
+            acked.send_if_modified(|seen| {
+                let newer = consumed > *seen;
+                *seen = (*seen).max(consumed);
+                newer
+            });
+        }
+    }
+
+    /// Also lifts the output limit, so that a closing session can drain.
     /// Returns with the lock released: closing can wait on a full input queue.
     async fn take(&self, id: &str) -> Option<S> {
-        self.0.lock().await.remove(id)
+        self.0.lock().await.remove(id).map(|(session, _)| session)
     }
 
     /// Forwards a session's events, then forgets the session.
-    async fn serve(&self, id: &str, events: mpsc::Receiver<Event>, send: impl FnMut(TermEvent) -> bool) {
-        forward(events, send).await;
+    async fn serve(
+        &self,
+        id: &str,
+        events: mpsc::Receiver<Event>,
+        acked: watch::Receiver<u64>,
+        send: impl FnMut(TermEvent) -> bool,
+    ) {
+        forward(events, acked, send).await;
         self.take(id).await;
     }
 }
@@ -61,7 +92,7 @@ impl<S: Clone> Sessions<S> {
 impl Sessions {
     pub async fn close_all(&self) {
         let sessions: Vec<_> = self.0.lock().await.drain().collect();
-        for (_, session) in sessions {
+        for (_, (session, _)) in sessions {
             // Each on its own, so a stalled session cannot hold up locking.
             tauri::async_runtime::spawn(async move { session.close().await });
         }
@@ -69,10 +100,21 @@ impl Sessions {
 }
 
 /// Passes events to the webview in order, joining output that arrives together.
+/// Events are not taken while the webview is behind, which fills the session's
+/// queue and so stops it reading from the server. Input is not affected.
 /// Returns when the session has ended or `send` reports that nobody is listening.
-async fn forward(mut events: mpsc::Receiver<Event>, mut send: impl FnMut(TermEvent) -> bool) {
+async fn forward(
+    mut events: mpsc::Receiver<Event>,
+    mut acked: watch::Receiver<u64>,
+    mut send: impl FnMut(TermEvent) -> bool,
+) {
     let mut sent: Option<Instant> = None;
-    while let Some(mut event) = events.recv().await {
+    let mut output = 0u64;
+    loop {
+        wait_for_webview(&mut acked, output).await;
+        let Some(mut event) = events.recv().await else {
+            return;
+        };
         let mut following = None;
         if let Event::Output(batch) = &mut event {
             let deadline = sent.map(|at| at + BATCH_WINDOW);
@@ -96,12 +138,23 @@ async fn forward(mut events: mpsc::Receiver<Event>, mut send: impl FnMut(TermEve
                 }
             }
             sent = Some(Instant::now());
+            output += batch.len() as u64;
         }
         for event in std::iter::once(event).chain(following) {
             let last = matches!(event, Event::Closed { .. });
             if !send(term_event(event)) || last {
                 return;
             }
+        }
+    }
+}
+
+/// Waits while `HIGH_WATER` or more of the `output` sent is unprocessed. Gives
+/// up after `STALL_LIMIT` without progress, or once the session has been taken.
+async fn wait_for_webview(acked: &mut watch::Receiver<u64>, output: u64) {
+    while output.saturating_sub(*acked.borrow_and_update()) >= HIGH_WATER {
+        if !matches!(timeout(STALL_LIMIT, acked.changed()).await, Ok(Ok(()))) {
+            break;
         }
     }
 }
@@ -223,10 +276,11 @@ pub(crate) async fn ssh_connect(
     crate::sync::record(&state, label, address, username);
     let session_id = new_id();
     let sessions = state.sessions.clone();
-    sessions.insert(session_id.clone(), session).await;
+    let acked = sessions.insert(session_id.clone(), session).await;
     let id = session_id.clone();
     tauri::async_runtime::spawn(async move {
-        sessions.serve(&id, events, |event| on_event.send(event).is_ok()).await;
+        let send = |event| on_event.send(event).is_ok();
+        sessions.serve(&id, events, acked, send).await;
     });
     Ok(Connected::Ok { session_id })
 }
@@ -265,6 +319,13 @@ pub(crate) async fn ssh_write(state: State<'_, AppState>, session_id: String, da
     if let Some(session) = state.sessions.get(&session_id).await {
         session.write(data.into_bytes()).await;
     }
+    Ok(())
+}
+
+/// The webview has processed `consumed` bytes of the session's output so far.
+#[tauri::command]
+pub(crate) async fn ssh_ack(state: State<'_, AppState>, session_id: String, consumed: u64) -> Result<(), String> {
+    state.sessions.acknowledge(&session_id, consumed).await;
     Ok(())
 }
 
@@ -312,6 +373,100 @@ mod tests {
         }
     }
 
+    /// A receiver whose sender is gone, so nothing is ever held back.
+    fn unlimited() -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
+
+    /// Lets the forwarder run until it can do no more without time passing.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// A forwarder with 4 MiB of output queued, then a close, and what it sends.
+    async fn flooded(
+        sessions: &Sessions<()>,
+    ) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedReceiver<TermEvent>) {
+        let acked = sessions.insert("id".into(), ()).await;
+        let (tx, rx) = mpsc::channel(128);
+        for _ in 0..64 {
+            tx.try_send(Event::Output(vec![b'x'; BATCH_LIMIT])).unwrap();
+        }
+        tx.try_send(Event::Closed { exit_code: Some(0) }).unwrap();
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        let sessions = sessions.clone();
+        let task = tokio::spawn(async move {
+            sessions.serve("id", rx, acked, move |e| seen_tx.send(e).is_ok()).await;
+        });
+        (task, seen)
+    }
+
+    fn drain(seen: &mut mpsc::UnboundedReceiver<TermEvent>, got: &mut Received) {
+        while let Ok(event) = seen.try_recv() {
+            got.take(event);
+        }
+    }
+
+    const HIGH: usize = HIGH_WATER as usize;
+
+    #[tokio::test(start_paused = true)]
+    async fn output_pauses_until_the_webview_catches_up() {
+        let sessions = Sessions::<()>::default();
+        let (task, mut seen) = flooded(&sessions).await;
+        let mut got = Received::default();
+        settle().await;
+        drain(&mut seen, &mut got);
+        assert_eq!(got.output.len(), HIGH);
+        // Too little progress to get below the mark.
+        sessions.acknowledge("id", 0).await;
+        settle().await;
+        drain(&mut seen, &mut got);
+        assert_eq!(got.output.len(), HIGH);
+        sessions.acknowledge("id", BATCH_LIMIT as u64).await;
+        // An older acknowledgement arriving late changes nothing.
+        sessions.acknowledge("id", 1).await;
+        settle().await;
+        drain(&mut seen, &mut got);
+        assert_eq!(got.output.len(), HIGH + BATCH_LIMIT);
+        while got.closed.is_none() {
+            sessions.acknowledge("id", got.output.len() as u64).await;
+            settle().await;
+            drain(&mut seen, &mut got);
+        }
+        assert_eq!(got.output.len(), 64 * BATCH_LIMIT);
+        task.await.unwrap();
+        assert!(sessions.get("id").await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_acknowledgements_only_slow_the_session() {
+        let sessions = Sessions::<()>::default();
+        let (task, mut seen) = flooded(&sessions).await;
+        let mut got = Received::default();
+        settle().await;
+        drain(&mut seen, &mut got);
+        tokio::time::sleep(STALL_LIMIT).await;
+        drain(&mut seen, &mut got);
+        assert_eq!(got.output.len(), HIGH + BATCH_LIMIT);
+        task.await.unwrap();
+        drain(&mut seen, &mut got);
+        assert_eq!((got.output.len(), got.closed), (64 * BATCH_LIMIT, Some(Some(0))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_paused_session_drains_it_at_once() {
+        let sessions = Sessions::<()>::default();
+        let (task, mut seen) = flooded(&sessions).await;
+        settle().await;
+        let started = Instant::now();
+        sessions.take("id").await;
+        task.await.unwrap();
+        assert!(started.elapsed() < STALL_LIMIT);
+        let mut got = Received::default();
+        drain(&mut seen, &mut got);
+        assert_eq!((got.output.len(), got.closed), (64 * BATCH_LIMIT, Some(Some(0))));
+    }
+
     #[tokio::test]
     async fn queued_output_is_batched_in_order_and_flushed_on_close() {
         let (tx, rx) = mpsc::channel(256);
@@ -323,7 +478,7 @@ mod tests {
         }
         tx.try_send(Event::Closed { exit_code: Some(3) }).unwrap();
         let mut got = Received::default();
-        forward(rx, |event| {
+        forward(rx, unlimited(), |event| {
             got.take(event);
             true
         })
@@ -341,7 +496,7 @@ mod tests {
         tx.try_send(Event::Output(b"b".to_vec())).unwrap();
         drop(tx);
         let mut got = Received::default();
-        forward(rx, |event| {
+        forward(rx, unlimited(), |event| {
             got.take(event);
             true
         })
@@ -353,11 +508,11 @@ mod tests {
     async fn a_finished_session_is_forgotten() {
         let sessions = Sessions::<()>::default();
         for (id, listening) in [("ended", true), ("abandoned", false)] {
-            sessions.insert(id.into(), ()).await;
+            let acked = sessions.insert(id.into(), ()).await;
             let (tx, rx) = mpsc::channel(8);
             tx.try_send(Event::Closed { exit_code: None }).unwrap();
             drop(tx);
-            sessions.serve(id, rx, |_| listening).await;
+            sessions.serve(id, rx, acked, |_| listening).await;
             assert!(sessions.get(id).await.is_none());
         }
     }
@@ -390,7 +545,7 @@ mod tests {
             true
         };
         if batched {
-            forward(rx, send).await;
+            forward(rx, unlimited(), send).await;
         } else {
             unbatched(rx, send).await;
         }
@@ -404,7 +559,7 @@ mod tests {
         let (seen_tx, mut seen) = mpsc::unbounded_channel();
         let send = move |_| seen_tx.send(std::time::Instant::now()).is_ok();
         let task = if batched {
-            tokio::spawn(forward(rx, send))
+            tokio::spawn(forward(rx, unlimited(), send))
         } else {
             tokio::spawn(unbatched(rx, send))
         };

@@ -174,7 +174,11 @@ pub(crate) fn read(response: Result<ureq::http::Response<ureq::Body>, ureq::Erro
         404 => Err(Error::NotFound),
         409 => Ok(None),
         422 => Err(Error::NoEmail),
+        408 => Err(Error::Server("the server gave up waiting; check the connection and try again".into())),
         413 => Err(Error::Server("the vault is too large for the server".into())),
+        507 => Err(Error::Server(
+            "the server's limit is reached: too many shares or members, or too much shared data".into(),
+        )),
         status => Err(Error::Server(format!("the server answered with error {status}"))),
     }
 }

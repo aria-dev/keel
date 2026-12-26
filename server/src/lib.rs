@@ -16,7 +16,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 
 use oidc::Refused;
 
@@ -29,6 +29,8 @@ const SMALL_BODY_LIMIT: usize = 16 * 1024;
 /// How many requests may handle a vault or document at once. Each can hold
 /// about three times `BODY_LIMIT`, and the service has 128 MB.
 const LARGE_AT_ONCE: usize = 4;
+/// Of those, how many may be one account's. Two lets two devices sync at once.
+const LARGE_PER_ACCOUNT: usize = 2;
 /// Covers reading the body and waiting for a turn. Devices give up after 20 s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const FIELD_LIMIT: usize = 256;
@@ -69,6 +71,11 @@ async fn caller(parts: &Parts, app: &App) -> Result<Caller, StatusCode> {
 async fn authenticate(State(app): State<Arc<App>>, request: Request, next: Next) -> Result<Response, StatusCode> {
     let (mut parts, body) = request.into_parts();
     let known = caller(&parts, &app).await?;
+    let account = match &known {
+        Caller::Token(id) => id.clone(),
+        Caller::SignedIn(account) => account.id.clone(),
+    };
+    parts.extensions.insert(limits::Account(account));
     parts.extensions.insert(known);
     Ok(next.run(Request::from_parts(parts, body)).await)
 }
@@ -212,7 +219,7 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         .merge(sharing::document_routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .route_layer(from_fn_with_state(
-            Arc::new(Semaphore::new(LARGE_AT_ONCE)),
+            limits::Turns::new(LARGE_AT_ONCE, LARGE_PER_ACCOUNT),
             limits::one_of_few,
         ))
         // Added last, so it runs first.

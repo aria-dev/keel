@@ -28,6 +28,7 @@ export const api = {
     return invoke('ssh_connect', { hostId, cols, rows, trust, onEvent });
   },
   write: (sessionId, data) => invoke('ssh_write', { sessionId, data }),
+  ack: (sessionId, consumed) => invoke('ssh_ack', { sessionId, consumed }),
   resize: (sessionId, cols, rows) => invoke('ssh_resize', { sessionId, cols, rows }),
   close: (sessionId) => invoke('ssh_close', { sessionId }),
   syncStatus: () => invoke('sync_status'),

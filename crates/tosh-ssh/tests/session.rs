@@ -1,8 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tosh_ssh::{Credential, Error, Event, Target, connect, generate_key, public_key_of};
 
 /// A server that accepts one password and echoes whatever it receives.
@@ -35,7 +38,64 @@ impl server::Handler for Echo {
     }
 }
 
+const FLOOD: usize = 32 * 1024 * 1024;
+
+/// A server whose shell writes `FLOOD` bytes as fast as the client allows.
+#[derive(Clone, Default)]
+struct Flood {
+    channel: Arc<std::sync::Mutex<Option<Channel<Msg>>>>,
+    sent: Arc<AtomicUsize>,
+    interrupted: Arc<Notify>,
+}
+
+impl server::Handler for Flood {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        *self.channel.lock().unwrap() = Some(channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn shell_request(&mut self, _: ChannelId, _: &mut Session) -> Result<(), Self::Error> {
+        let channel = self.channel.lock().unwrap().take().unwrap();
+        let sent = self.sent.clone();
+        tokio::spawn(async move {
+            let chunk = vec![b'y'; 32 * 1024];
+            for _ in 0..FLOOD / chunk.len() {
+                channel.data_bytes(chunk.clone()).await.unwrap();
+                sent.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+            let _ = channel.close().await;
+        });
+        Ok(())
+    }
+
+    async fn data(&mut self, _: ChannelId, data: &[u8], _: &mut Session) -> Result<(), Self::Error> {
+        if data == b"\x03" {
+            self.interrupted.notify_one();
+        }
+        Ok(())
+    }
+}
+
 async fn serve() -> u16 {
+    serve_with(|| Echo).await
+}
+
+async fn serve_with<H>(handler: impl Fn() -> H + Send + 'static) -> u16
+where
+    H: server::Handler<Error = russh::Error> + Send + 'static,
+{
     let host_key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
     let mut config = server::Config::default();
     config.keys.push(host_key);
@@ -46,8 +106,9 @@ async fn serve() -> u16 {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = config.clone();
+            let handler = handler();
             tokio::spawn(async move {
-                if let Ok(running) = server::run_stream(config, stream, Echo).await {
+                if let Ok(running) = server::run_stream(config, stream, handler).await {
                     let _ = running.await;
                 }
             });
@@ -92,6 +153,50 @@ async fn host_keys_are_verified_and_the_shell_streams_data() {
         other => panic!("unexpected event: {other:?}"),
     }
     session.close().await;
+}
+
+/// What the app relies on to hold back a fast server: events left in the queue
+/// stop the server sending, while input still reaches it.
+#[tokio::test]
+async fn unread_output_stops_the_server_but_not_the_keyboard() {
+    let flood = Flood::default();
+    let server = flood.clone();
+    let port = serve_with(move || server.clone()).await;
+    let mut to = target(port, "", None);
+    to.credential = Credential::Auto {
+        identity_files: Vec::new(),
+        use_agent: false,
+    };
+    let Err(Error::UnknownHost { fingerprint }) = connect(to, 80, 24).await else {
+        panic!("expected an unseen host");
+    };
+    let mut to = target(port, "", Some(fingerprint));
+    to.credential = Credential::Auto {
+        identity_files: Vec::new(),
+        use_agent: false,
+    };
+    let (session, mut events) = connect(to, 80, 24).await.unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stalled_at = flood.sent.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(flood.sent.load(Ordering::SeqCst), stalled_at);
+    // The receive window, and what had left it for the event queue.
+    assert!(stalled_at < FLOOD / 4, "{stalled_at} bytes were accepted unread");
+
+    assert!(session.write(b"\x03".to_vec()).await);
+    tokio::time::timeout(Duration::from_secs(5), flood.interrupted.notified())
+        .await
+        .expect("Ctrl+C must arrive while output is held back");
+
+    let mut received = 0;
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::Output(data) => received += data.len(),
+            Event::Closed { .. } => break,
+        }
+    }
+    assert_eq!(received, FLOOD);
 }
 
 #[test]

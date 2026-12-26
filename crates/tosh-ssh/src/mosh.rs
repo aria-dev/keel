@@ -154,4 +154,31 @@ mod tests {
         assert_eq!(parse_connect(output), Some((60001, "4NeCCgvZFe2RnPgrcU1PQw".into())));
         assert_eq!(parse_connect("sh: mosh-server: not found"), None);
     }
+
+    /// Unread output must hold up the program, and all of it still arrive.
+    #[tokio::test]
+    async fn unread_output_stops_the_program() {
+        const BYTES: usize = 16 * 1024 * 1024;
+        let done = std::env::temp_dir().join(format!("tosh-pty-{}", std::process::id()));
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "stty raw; head -c \"$1\" /dev/zero; touch \"$2\"",
+            "sh",
+            &BYTES.to_string(),
+        ]);
+        command.arg(&done);
+        let (_session, mut events) = run(command, 80, 24).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!done.exists(), "the program ran ahead of the reader");
+        let mut received = 0;
+        while let Some(event) = events.recv().await {
+            match event {
+                Event::Output(data) => received += data.len(),
+                Event::Closed { .. } => break,
+            }
+        }
+        assert_eq!(received, BYTES);
+        std::fs::remove_file(done).unwrap();
+    }
 }

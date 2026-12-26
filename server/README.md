@@ -61,13 +61,13 @@ every member, so the server only holds ciphertext.
 ## Limits
 
 A vault or document request may be 8 MB and any other 16 KB. Four vault or document requests run at
-once; others wait. Once its headers have arrived, a request has 60 seconds to be answered. Slow
+once, at most two of them for one account; others wait. Once its headers have arrived, a request has 60 seconds to be answered. Slow
 headers are not timed out, so put a reverse proxy in front if that matters.
 
 ## What is stored
 
 In `/var/lib/tosh-server`: hashes of the tokens and, per account, the encrypted vault,
-its last 20 versions (`history/`) and the connection log.
+its last 20 versions (`history/`, up to 64 MB, so fewer of a large vault) and the connection log.
 
 - Anyone who copies the vault file can try passwords against it offline, so use a long master password.
 - The connection log is **not** encrypted. It is off unless a device turns it on.

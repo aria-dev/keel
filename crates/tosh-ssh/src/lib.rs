@@ -21,6 +21,8 @@ pub use zeroize::Zeroizing;
 /// Attaches to the same tmux session every time, creating it if needed.
 const TMUX: &str = "tmux -u new-session -A -s tosh";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The largest piece of output in one event.
+const EVENT_LIMIT: usize = 32 * 1024;
 
 pub struct Target {
     pub address: String,
@@ -183,7 +185,9 @@ async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mp
     let (mut reader, writer) = channel.split();
 
     let (input_tx, mut input_rx) = mpsc::channel::<Input>(256);
-    let (event_tx, event_rx) = mpsc::channel::<Event>(256);
+    // Unread events stop the reading below, which leaves russh's receive window
+    // unreturned and so stops the server. Kept short to bound what is held.
+    let (event_tx, event_rx) = mpsc::channel::<Event>(32);
 
     // Reading and writing run separately so a large paste cannot stall output.
     let writing = tokio::spawn(async move {
@@ -202,11 +206,14 @@ async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mp
 
     tokio::spawn(async move {
         let mut exit_code = None;
-        while let Some(message) = reader.wait().await {
+        'reading: while let Some(message) = reader.wait().await {
             match message {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                    if event_tx.send(Event::Output(data.to_vec())).await.is_err() {
-                        break;
+                    // russh joins output that waited, up to its whole window.
+                    for piece in data.chunks(EVENT_LIMIT) {
+                        if event_tx.send(Event::Output(piece.to_vec())).await.is_err() {
+                            break 'reading;
+                        }
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),

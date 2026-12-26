@@ -10,6 +10,7 @@
   import { api } from './api.js';
   import { decodeBase64 } from './base64.js';
   import { confirm } from './dialog.svelte.js';
+  import { acknowledger } from './flow.js';
   import { contextMenu, SEPARATOR } from './menu.svelte.js';
   import { clipboardAction } from './terminal-keys.js';
 
@@ -104,10 +105,13 @@
       onstate('closed');
     };
 
-    function onMessage(event) {
+    function onMessage(event, flow) {
       if (disposed) return;
-      if (event.kind === 'output') terminal.write(decodeBase64(event.data));
-      else {
+      if (event.kind === 'output') {
+        const bytes = decodeBase64(event.data);
+        // Called once xterm has processed the bytes, which lets more be read.
+        terminal.write(bytes, () => flow.consumed(bytes.length));
+      } else {
         sessionId = null;
         fail(event.exit_code == null ? 'Connection closed.' : `Session ended with code ${event.exit_code}.`);
       }
@@ -117,9 +121,10 @@
       const { cols, rows } = terminal;
       // The session can end before the call that reports it open has returned.
       let ended = false;
+      const flow = acknowledger();
       const result = await api.connect(host.id, cols, rows, trust, (event) => {
         ended ||= event.kind === 'closed';
-        onMessage(event);
+        onMessage(event, flow);
       });
       if (disposed) {
         if (result.status === 'ok') api.close(result.session_id);
@@ -128,6 +133,9 @@
       if (result.status === 'ok') {
         if (ended) return;
         sessionId = result.session_id;
+        const id = sessionId;
+        // A lost acknowledgement is covered by the next, or by the app's own timeout.
+        flow.attach((consumed) => api.ack(id, consumed).catch(() => {}));
         onstate('open');
         api.resize(sessionId, terminal.cols, terminal.rows);
         if (active) terminal.focus();

@@ -1,6 +1,7 @@
 //! What keeps requests from using up the server, and what every answer carries.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
@@ -8,13 +9,44 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 
 /// Answers up to this size are too small to need counting while they are sent.
 const SMALL_ANSWER: usize = 64 * 1024;
 /// The longest a slow reader keeps others waiting.
 const SEND_TIME: Duration = Duration::from_secs(60);
+
+/// Turns at handling a vault or document.
+pub(crate) struct Turns {
+    all: Arc<Semaphore>,
+    /// How many of `all` one account may hold, so that its slow requests cannot
+    /// take every turn.
+    per_account: usize,
+    /// By account. Only signed-in callers get here, so this stays small.
+    accounts: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl Turns {
+    pub(crate) fn new(at_once: usize, per_account: usize) -> Arc<Self> {
+        Arc::new(Self {
+            all: Arc::new(Semaphore::new(at_once)),
+            per_account,
+            accounts: Mutex::default(),
+        })
+    }
+
+    fn of(&self, account: &str) -> Arc<Semaphore> {
+        // Nothing panics while holding the lock.
+        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        let turns = accounts.entry(account.into());
+        turns.or_insert_with(|| Arc::new(Semaphore::new(self.per_account))).clone()
+    }
+}
+
+/// Whom a request's turn counts against, set once the caller is known.
+#[derive(Clone)]
+pub(crate) struct Account(pub String);
 
 pub(crate) async fn time_limit(
     State(limit): State<Duration>,
@@ -26,17 +58,21 @@ pub(crate) async fn time_limit(
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)
 }
 
-/// Lets only as many requests through at once as `permits` allows. A large
-/// answer keeps its place until it has been sent.
+/// Lets only as many requests through at once as `turns` allows. A large answer
+/// keeps its place until it has been sent.
 pub(crate) async fn one_of_few(
-    State(permits): State<Arc<Semaphore>>,
+    State(turns): State<Arc<Turns>>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let permit = permits
-        .acquire_owned()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let closed = |_| StatusCode::SERVICE_UNAVAILABLE;
+    let account = request.extensions().get::<Account>().map(|a| turns.of(&a.0));
+    // The account's turn first, so that waiting for it holds up nobody else.
+    let own = match account {
+        Some(own) => Some(own.acquire_owned().await.map_err(closed)?),
+        None => None,
+    };
+    let permit = (own, turns.all.clone().acquire_owned().await.map_err(closed)?);
     let (parts, body) = next.run(request).await.into_parts();
     // Already in memory: every answer here is built whole.
     let bytes = to_bytes(body, usize::MAX)
@@ -46,7 +82,7 @@ pub(crate) async fn one_of_few(
 }
 
 /// Holds `permit` until the returned bytes are dropped, or `limit` passes.
-fn hold(bytes: Bytes, permit: OwnedSemaphorePermit, limit: Duration) -> Bytes {
+fn hold(bytes: Bytes, permit: impl Send + 'static, limit: Duration) -> Bytes {
     struct Held {
         bytes: Bytes,
         _sent: oneshot::Sender<()>,
@@ -81,9 +117,9 @@ pub(crate) async fn private_answers(request: Request, next: Next) -> Response {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Router;
     use axum::middleware::from_fn_with_state;
-    use axum::routing::get;
+    use axum::routing::{MethodRouter, get};
+    use axum::{Extension, Router};
 
     use super::*;
 
@@ -121,13 +157,38 @@ mod tests {
         };
         let app = Router::new()
             .route("/", get(slow))
-            .route_layer(from_fn_with_state(Arc::new(Semaphore::new(2)), one_of_few));
+            .route_layer(from_fn_with_state(Turns::new(2, 2), one_of_few));
         let url = serve(app).await;
         let calls: Vec<_> = (0..6).map(|_| status(url.clone())).collect();
         for call in calls {
             assert_eq!(call.await.unwrap(), 200);
         }
         assert_eq!(MOST.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_account_cannot_take_every_turn() {
+        // Long enough to stay in the way, short enough for the test to end.
+        let slow = || async { tokio::time::sleep(Duration::from_secs(2)).await };
+        let account = |name: &str| Extension(Account(name.into()));
+        let turns = Turns::new(3, 2);
+        let limited = |route: MethodRouter, name| {
+            route
+                .route_layer(from_fn_with_state(turns.clone(), one_of_few))
+                .route_layer(account(name))
+        };
+        let app = Router::new()
+            .route("/greedy", limited(get(slow), "greedy"))
+            .route("/other", limited(get(|| async {}), "other"));
+        let url = serve(app).await;
+        let stuck: Vec<_> = (0..4).map(|_| status(format!("{url}/greedy"))).collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(turns.all.available_permits(), 1);
+        let other = status(format!("{url}/other"));
+        assert_eq!(timeout(Duration::from_secs(5), other).await.unwrap().unwrap(), 200);
+        for call in stuck {
+            assert_eq!(call.await.unwrap(), 200);
+        }
     }
 
     #[tokio::test]
