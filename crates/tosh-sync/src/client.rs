@@ -215,6 +215,7 @@ pub(crate) fn read(response: Result<ureq::http::Response<ureq::Body>, ureq::Erro
         422 => Err(Error::NoEmail),
         408 => Err(Error::Server("the server gave up waiting; check the connection and try again".into())),
         413 => Err(Error::Server("the vault is too large for the server".into())),
+        429 => Err(Error::Server("the server is busy with other uploads; try again in a minute".into())),
         507 => Err(Error::Server(
             "the server's limit is reached: too many shares or members, or too much shared data".into(),
         )),
@@ -278,6 +279,16 @@ mod tests {
         assert!(!allows(server, carrier, own, Some(own6), carrier));
         // Outside the range, nothing about the routes helps.
         assert!(!allows("8.8.8.8", own, own, Some(own6), "192.168.1.4"));
+    }
+
+    #[test]
+    fn server_limits_are_explained() {
+        for (status, says) in [(408, "gave up waiting"), (429, "busy"), (507, "limit is reached")] {
+            let body = ureq::Body::builder().data("");
+            let reply = ureq::http::Response::builder().status(status).body(body).unwrap();
+            let message = read(Ok(reply)).unwrap_err().to_string();
+            assert!(message.contains(says), "{status}: {message}");
+        }
     }
 
     #[test]
