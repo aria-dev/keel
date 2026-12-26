@@ -28,12 +28,14 @@ struct Provider {
     person: Mutex<String>,
     issued: AtomicU64,
     audience: Mutex<String>,
+    /// Whether tokens stop carrying an email address.
+    no_email: AtomicBool,
 }
 
 impl Provider {
     fn tokens(&self, person: &str) -> String {
         let n = self.issued.fetch_add(1, Ordering::SeqCst);
-        let claims = serde_json::json!({
+        let mut claims = serde_json::json!({
             "iss": self.issuer,
             "aud": *self.audience.lock().unwrap(),
             "sub": format!("id-{person}"),
@@ -42,6 +44,9 @@ impl Provider {
             "groups": ["tosh-users"],
             "exp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600,
         });
+        if self.no_email.load(Ordering::SeqCst) {
+            claims.as_object_mut().unwrap().remove("email");
+        }
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("k1".into());
         let access = encode(&header, &claims, &self.key).unwrap();
@@ -90,6 +95,7 @@ fn provider(runtime: &tokio::runtime::Runtime) -> Arc<Provider> {
         person: Mutex::new("asha".into()),
         issued: AtomicU64::new(0),
         audience: Mutex::new("tosh".into()),
+        no_email: AtomicBool::new(false),
     });
     let token = Arc::clone(&provider);
     let app = Router::new()
@@ -678,6 +684,53 @@ fn a_declined_share_is_not_offered_again_on_any_device() {
     // Sharing it again asks again.
     share();
     assert_eq!(pending(&laptop).len(), 1);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shares_that_cannot_be_sent_for_want_of_an_email_count_as_unsynced() {
+    let dir = std::env::temp_dir().join(format!("tosh-noemail-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+
+    let asha = Device::new(&dir, &provider, &server, "asha");
+    let _ben = Device::new(&dir, &provider, &server, "ben");
+    let outcome = |who: &Device| {
+        *provider.person.lock().unwrap() = "asha".into();
+        tosh_sync::sync(&who.slot, &who.sync).unwrap()
+    };
+
+    // With nothing shared, there is nothing to lose.
+    provider.no_email.store(true, Ordering::SeqCst);
+    assert!(outcome(&asha).unsynced.is_empty());
+
+    provider.no_email.store(false, Ordering::SeqCst);
+    asha.update(|d| {
+        d.upsert_project(Project {
+            id: "work".into(),
+            name: "Work".into(),
+        });
+        d.upsert_folder(Folder {
+            id: "servers".into(),
+            project_id: "work".into(),
+            name: "servers".into(),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
+
+    provider.no_email.store(true, Ordering::SeqCst);
+    let outcome = outcome(&asha);
+    assert!(outcome.unsynced.iter().any(|p| p.contains("verified email")), "{:?}", outcome.unsynced);
+    assert_eq!(outcome.problems, outcome.unsynced);
 
     std::fs::remove_dir_all(dir).unwrap();
 }

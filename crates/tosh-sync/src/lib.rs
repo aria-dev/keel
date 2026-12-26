@@ -32,7 +32,7 @@ pub enum Error {
     NeedsPassword,
     #[error("the server does not have that; it may need updating")]
     NotFound,
-    #[error("your sign-in provider did not give an email address, so sharing is unavailable")]
+    #[error("your sign-in provider did not give a verified email address, so sharing is unavailable")]
     NoEmail,
     #[error("your sign-in has expired; sign in again")]
     SignInAgain,
@@ -334,8 +334,17 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
                     outcome.changed = true;
                 }
             }
-            // A server from before sharing, or a provider without emails.
-            Err(Error::NotFound | Error::NoEmail) => {}
+            // A server from before sharing.
+            Err(Error::NotFound) => {}
+            // Harmless with nothing shared. Otherwise changes may be unsent,
+            // and signing out must not take them for saved.
+            Err(error @ Error::NoEmail) => {
+                if lock(slot).as_ref().is_some_and(|v| !v.data().shares.is_empty()) {
+                    let problem = format!("Shares were not synced: {error}.");
+                    outcome.problems.push(problem.clone());
+                    outcome.unsynced.push(problem);
+                }
+            }
             Err(error) => return Err(error),
         }
     }
