@@ -95,6 +95,21 @@ impl Client {
         })
     }
 
+    /// A JSON call. `None` means "conflict".
+    pub(crate) fn call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<Option<String>, Error> {
+        let url = format!("{}{path}", self.base);
+        let auth = self.authorization.as_str();
+        let text = body.map(|b| b.to_string());
+        let json = "application/json";
+        let response = match (method, text) {
+            ("GET", _) => self.agent.get(url).header("Authorization", auth).call(),
+            ("DELETE", _) => self.agent.delete(url).header("Authorization", auth).call(),
+            ("PUT", Some(b)) => self.agent.put(url).header("Authorization", auth).header("Content-Type", json).send(b),
+            (_, b) => self.agent.post(url).header("Authorization", auth).header("Content-Type", json).send(b.unwrap_or_default()),
+        };
+        read(response)
+    }
+
     pub fn download(&self) -> Result<Stored, Error> {
         let response = self
             .agent
@@ -156,7 +171,9 @@ pub(crate) fn read(response: Result<ureq::http::Response<ureq::Body>, ureq::Erro
         401 => Err(Error::Server("the server did not accept this sign-in or token".into())),
         403 => Err(Error::Server("your account is not allowed to sync here".into())),
         503 => Err(Error::Server("the server cannot reach its sign-in provider; try again".into())),
+        404 => Err(Error::NotFound),
         409 => Ok(None),
+        422 => Err(Error::NoEmail),
         413 => Err(Error::Server("the vault is too large for the server".into())),
         status => Err(Error::Server(format!("the server answered with error {status}"))),
     }

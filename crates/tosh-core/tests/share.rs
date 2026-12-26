@@ -79,12 +79,10 @@ fn only_the_holder_of_the_key_can_open_a_share() {
     assert!(!doc.contains("private-k") && !doc.contains("example.com"));
 
     let sealed = link.key_for(&friend.public_key().unwrap()).unwrap();
-    let receive = |who: &Identity| {
-        let owner = "me@example.com".into();
-        Link::received(who, "s".into(), &sealed, Root::Folder, "shared".into(), owner, false)
-    };
-    let theirs = receive(&friend).unwrap();
-    assert!(theirs.open(&doc).unwrap() == owner().extract(&link));
+    let receive = |who: &Identity| Link::received(who, "s".into(), &sealed, "me@example.com".into(), false, &doc);
+    let (theirs, contents) = receive(&friend).unwrap().unwrap();
+    assert!(theirs.kind == Root::Folder && theirs.root == "shared");
+    assert!(contents == owner().extract(&link));
     assert!(receive(&Identity::generate()).is_err());
     assert_eq!(fingerprint(&friend.public_key().unwrap()).unwrap().len(), 24);
 }
@@ -114,6 +112,38 @@ fn applying_changes_keeps_the_owners_layout_and_removal_cleans_up() {
     let held = friend.extract(&link);
     friend.apply_share(&link, &held, &Data::default(), "mine");
     assert!(friend.hosts.is_empty() && friend.folders.is_empty() && friend.keys.is_empty());
+}
+
+#[test]
+fn the_shared_order_is_followed() {
+    let mut data = owner();
+    let link = link(Root::Folder, "shared");
+    let view = data.extract(&link);
+    let mut swapped = view.clone();
+    swapped.hosts.reverse();
+    data.apply_share(&link, &view, &swapped, "p");
+    assert!(data.extract(&link) == swapped);
+}
+
+#[test]
+fn a_share_cannot_reach_outside_itself() {
+    let mut data = owner();
+    let link = link(Root::Folder, "shared");
+    let view = data.extract(&link);
+    let private = data.hosts.iter().find(|h| !view.hosts.contains(h) && !view.hosts.iter().any(|v| v.id == h.id)).cloned().unwrap();
+    let mut hostile = view.clone();
+    let mut takeover = private.clone();
+    takeover.address = "attacker.example.com".into();
+    takeover.folder_id = Some("shared".into());
+    takeover.project_id.clear();
+    hostile.hosts.push(takeover);
+    if let Some(key) = hostile.keys.first_mut() {
+        key.private_key = "replaced".into();
+    }
+    let keys = data.keys.clone();
+    data.apply_share(&link, &view, &hostile, "p");
+    assert!(data.hosts.contains(&private));
+    assert!(data.keys == keys);
 }
 
 #[test]

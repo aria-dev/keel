@@ -82,29 +82,40 @@ impl Link {
         }
     }
 
-    /// A share received from someone else.
+    /// A share received from someone else, with its contents. `None` if there
+    /// is nothing in it to show.
     pub fn received(
         identity: &Identity,
         id: String,
         sealed_key: &str,
-        kind: Root,
-        root: String,
         owner: String,
         editor: bool,
-    ) -> Result<Self> {
+        doc: &str,
+    ) -> Result<Option<(Self, Data)>> {
         let key = identity
             .secret_key()?
             .unseal(&crypto::decode(sealed_key)?)
             .map_err(|_| Error::WrongSecret)?;
-        Ok(Self {
+        let mut link = Self {
             id,
-            kind,
-            root,
+            kind: Root::Host,
+            root: String::new(),
             owner,
             mine: false,
             editor,
             key: BASE64.encode(&key),
-        })
+        };
+        let contents = link.open(doc)?;
+        // A shared group is the one without a parent; a shared host has no group.
+        if let Some(folder) = contents.folders.iter().find(|f| f.parent_id.is_none()) {
+            link.kind = Root::Folder;
+            link.root.clone_from(&folder.id);
+        } else if let Some(host) = contents.hosts.first() {
+            link.root.clone_from(&host.id);
+        } else {
+            return Ok(None);
+        }
+        Ok(Some((link, contents)))
     }
 
     /// This share's key, locked so that only the holder of `public_key` can read it.
@@ -156,7 +167,7 @@ impl Data {
 
     /// Fills in what `item` takes from the groups starting at `next`, which the
     /// other members will not have.
-    fn settle(&self, mut next: Option<&str>, item: &mut Folder) {
+    fn settle<'a>(&'a self, mut next: Option<&'a str>, item: &mut Folder) {
         for _ in 0..self.folders.len() {
             let Some(parent) = next.and_then(|id| self.folders.iter().find(|f| f.id == id)) else {
                 break;
@@ -252,6 +263,25 @@ impl Data {
         })
     }
 
+    /// Someone else wrote `after`, so only what stays inside the share is
+    /// taken from it: nothing may replace, move into or use what is outside.
+    fn confined(&self, link: &Link, before: &Data, after: &Data) -> Data {
+        let mut part = after.clone();
+        let folder_outside = |id: &str| self.folders.iter().any(|f| f.id == id) && !before.folders.iter().any(|f| f.id == id);
+        let host_outside = |id: &str| self.hosts.iter().any(|h| h.id == id) && !before.hosts.iter().any(|h| h.id == id);
+        part.folders.retain(|f| !folder_outside(&f.id));
+        part.hosts.retain(|h| !host_outside(&h.id));
+        let folders: Vec<String> = part.folders.iter().map(|f| f.id.clone()).collect();
+        let keys: Vec<String> = part.keys.iter().map(|k| k.id.clone()).collect();
+        let inside = |id: &Option<String>| id.as_ref().is_some_and(|id| folders.contains(id));
+        part.folders.retain(|f| f.id == link.root || inside(&f.parent_id));
+        part.hosts.retain(|h| h.id == link.root || inside(&h.folder_id));
+        let allowed = |auth: &Auth| !matches!(auth, Auth::Key { key_id } if !keys.contains(key_id));
+        part.hosts.retain(|h| allowed(&h.auth));
+        part.folders.retain(|f| f.auth.as_ref().is_none_or(allowed));
+        part
+    }
+
     /// Brings this vault's copy of a share from `before` (as extracted) to
     /// `after`. Only what differs is written, so settings the owner inherits
     /// stay inherited. New arrivals go to `project`.
@@ -269,6 +299,7 @@ impl Data {
                 .map(|h| (h.project_id.clone(), h.folder_id.clone())),
         };
         let (project, above) = place.unwrap_or_else(|| (project.into(), None));
+        let after = &self.confined(link, before, after);
 
         for folder in &after.folders {
             if before.folders.contains(folder) {
@@ -292,10 +323,10 @@ impl Data {
             }
             self.upsert_host(host);
         }
+        // Keys are never edited, so one already here is never replaced.
         for key in &after.keys {
-            match self.keys.iter_mut().find(|k| k.id == key.id) {
-                Some(existing) => *existing = key.clone(),
-                None => self.keys.push(key.clone()),
+            if !self.keys.iter().any(|k| k.id == key.id) {
+                self.keys.push(key.clone());
             }
         }
 
@@ -316,6 +347,10 @@ impl Data {
                 let _ = self.delete_key(&key.id);
             }
         }
+        // Members see one order, so their copies compare equal.
+        reorder(&mut self.folders, &after.folders, |f| &f.id);
+        reorder(&mut self.hosts, &after.hosts, |h| &h.id);
+        reorder(&mut self.keys, &after.keys, |k| &k.id);
     }
 
     /// Refuses a change to anything this vault may only view.
@@ -329,5 +364,18 @@ impl Data {
             }
         }
         Ok(())
+    }
+}
+
+/// Puts the items named in `order` into that order, within the places they
+/// already occupy.
+fn reorder<T>(items: &mut [T], order: &[T], id: impl Fn(&T) -> &String) {
+    let rank = |item: &T| order.iter().position(|o| id(o) == id(item));
+    let places: Vec<usize> = (0..items.len()).filter(|&i| rank(&items[i]).is_some()).collect();
+    // Selection by swapping: shares are small.
+    for (at, &place) in places.iter().enumerate() {
+        if let Some(&next) = places[at..].iter().min_by_key(|&&i| rank(&items[i])) {
+            items.swap(place, next);
+        }
     }
 }

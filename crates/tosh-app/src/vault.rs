@@ -110,6 +110,20 @@ pub(crate) struct Tree {
     hosts: Vec<HostView>,
     keys: Vec<KeyView>,
     snippets: Vec<Snippet>,
+    shares: Vec<ShareView>,
+    /// What others compare before sharing with this person.
+    fingerprint: Option<String>,
+}
+
+/// A share without its key.
+#[derive(Serialize)]
+struct ShareView {
+    id: String,
+    kind: tosh_core::Root,
+    root: String,
+    owner: String,
+    mine: bool,
+    editor: bool,
 }
 
 /// A group without its saved password.
@@ -207,6 +221,23 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
             hosts: hosts.collect(),
             keys: keys.collect(),
             snippets: data.snippets.clone(),
+            shares: data
+                .shares
+                .iter()
+                .map(|l| ShareView {
+                    id: l.id.clone(),
+                    kind: l.kind,
+                    root: l.root.clone(),
+                    owner: l.owner.clone(),
+                    mine: l.mine,
+                    editor: l.editor,
+                })
+                .collect(),
+            fingerprint: data
+                .identity
+                .as_ref()
+                .and_then(|i| i.public_key().ok())
+                .and_then(|k| tosh_core::fingerprint(&k).ok()),
         })
     })
 }

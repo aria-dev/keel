@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,8 @@ type Reply<T> = Result<T, StatusCode>;
 pub(crate) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/me", put(publish))
-        .route("/v1/people", get(find))
+        // A body, not a query string: addresses stay out of proxy logs.
+        .route("/v1/people", post(find))
         .route("/v1/shares", get(list).post(create))
         .route("/v1/shares/{id}", get(download).put(upload).delete(remove))
         .route("/v1/shares/{id}/members", get(members))
@@ -37,7 +38,12 @@ struct PublicKey {
     public_key: String,
 }
 
-async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<PublicKey>) -> Reply<StatusCode> {
+#[derive(Serialize)]
+struct Me {
+    account: String,
+}
+
+async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<PublicKey>) -> Reply<Json<Me>> {
     let key = &body.public_key;
     let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b);
     if key.is_empty() || key.len() > PUBLIC_KEY_LIMIT || !key.bytes().all(base64) {
@@ -51,7 +57,7 @@ async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<Pub
     };
     let _writing = app.writes.lock().await;
     app.store.save_profile(&me.id, &profile).map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(Me { account: me.id }))
 }
 
 #[derive(Deserialize)]
@@ -67,7 +73,7 @@ struct Person {
     public_key: String,
 }
 
-async fn find(State(app): State<Arc<App>>, _: SignedIn, Query(wanted): Query<Wanted>) -> Reply<Json<Person>> {
+async fn find(State(app): State<Arc<App>>, _: SignedIn, Json(wanted): Json<Wanted>) -> Reply<Json<Person>> {
     let wanted = wanted.email.to_lowercase();
     let mut matches = app
         .store

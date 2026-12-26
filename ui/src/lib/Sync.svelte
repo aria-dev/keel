@@ -4,7 +4,7 @@
   import { confirm } from './dialog.svelte.js';
   import { loadStatus, sync, syncNow } from './sync.svelte.js';
 
-  let { onchanged } = $props();
+  let { fingerprint, onchanged } = $props();
 
   let server = $state(import.meta.env.VITE_TOSH_SERVER ?? '');
   let token = $state('');
@@ -64,6 +64,7 @@
   {#if sync.status}
     <p>Server: <span class="mono">{sync.status.server}</span></p>
     {#if sync.status.account}<p>Account: <strong>{sync.status.account}</strong></p>{/if}
+    {#if sync.status.account && fingerprint}<p class="muted">Your sharing fingerprint: <code>{fingerprint}</code></p>{/if}
     <p class="muted">Last synced: {when(sync.status.last_sync)}</p>
     <p class="muted">Connection log: {sync.status.record_activity ? 'on' : 'off'}</p>
     {#if sync.error}<p class="error">{sync.error}</p>{/if}

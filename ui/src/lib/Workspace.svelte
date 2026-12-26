@@ -13,6 +13,7 @@
   import GroupForm from './GroupForm.svelte';
   import HostForm from './HostForm.svelte';
   import Hosts from './Hosts.svelte';
+  import ShareDrawer from './ShareDrawer.svelte';
   import Keys from './Keys.svelte';
   import { closeMenu, contextMenu } from './menu.svelte.js';
   import Sidebar from './Sidebar.svelte';
@@ -37,6 +38,8 @@
   let panel = $state(false);
   const terminals = {};
   let sidebar = $state(), hosts = $state(), keys = $state(), snippets = $state();
+
+  let sharing = $state(null); // { kind: 'folder' | 'host', id, name }
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
@@ -207,13 +210,13 @@
 
     <main>
       {#if view === 'sync'}
-        <Sync onchanged={reload} />
+        <Sync fingerprint={tree.fingerprint} onchanged={reload} />
       {:else if view === 'keys'}
         <Keys bind:this={keys} keys={tree.keys} onchanged={reload} />
       {:else if view === 'snippets'}
         <Snippets bind:this={snippets} snippets={tree.snippets} onchanged={reload} />
       {:else if view === 'hosts'}
-        <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
+        <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {/if}
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->
@@ -239,6 +242,16 @@
     keys={tree.keys}
     onclose={() => (editingGroup = null)}
     onsaved={() => { editingGroup = null; reload(); }}
+  />
+{/if}
+
+{#if sharing}
+  <ShareDrawer
+    item={sharing}
+    share={tree.shares.find((s) => s.root === sharing.id)}
+    fingerprint={tree.fingerprint}
+    onclose={() => (sharing = null)}
+    onchanged={refresh}
   />
 {/if}
 

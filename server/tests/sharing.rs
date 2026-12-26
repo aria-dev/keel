@@ -101,8 +101,8 @@ impl Fixture {
     /// Publishes a profile and returns the account id.
     fn publish(&self, token: &str, email: &str) -> String {
         let (status, _) = self.call(token, "PUT", "/v1/me", Some(json!({ "public_key": "a2V5" })));
-        assert_eq!(status, 204);
-        let (status, person) = self.call(token, "GET", &format!("/v1/people?email={email}"), None);
+        assert_eq!(status, 200);
+        let (status, person) = self.call(token, "POST", "/v1/people", Some(json!({ "email": email })));
         assert_eq!(status, 200);
         person["account"].as_str().unwrap().into()
     }
@@ -241,15 +241,15 @@ fn people_are_found_by_the_email_in_their_token() {
     let asha = f.token("asha", Some("asha@example.com"));
 
     // Signed in but not published.
-    assert_eq!(f.call(&asha, "GET", "/v1/people?email=asha@example.com", None).0, 404);
+    assert_eq!(f.call(&asha, "POST", "/v1/people", Some(json!({ "email": "asha@example.com" }))).0, 404);
     assert_eq!(f.call(&f.token("x", None), "PUT", "/v1/me", key.clone()).0, 422);
     let long = Some(json!({ "public_key": "a".repeat(65) }));
     assert_eq!(f.call(&asha, "PUT", "/v1/me", long).0, 400);
 
     f.publish(&asha, "Asha@Example.com");
     let other = f.token("other", Some("ASHA@example.com"));
-    assert_eq!(f.call(&other, "PUT", "/v1/me", key.clone()).0, 204);
-    assert_eq!(f.call(&asha, "GET", "/v1/people?email=asha@example.com", None).0, 409);
+    assert_eq!(f.call(&other, "PUT", "/v1/me", key.clone()).0, 200);
+    assert_eq!(f.call(&asha, "POST", "/v1/people", Some(json!({ "email": "asha@example.com" }))).0, 409);
 
     // Token accounts may sync but not share.
     let token = Store::new(&f.dir).unwrap().add_user("device").unwrap();

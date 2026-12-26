@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::State;
-use tosh_sync::{Activity, Credential, Error, Outcome, Session, Status};
+use tosh_core::Root;
+use tosh_sync::{Activity, Credential, Error, Member, Outcome, Person, Session, Status};
 
 use crate::AppState;
 use crate::vault::text;
@@ -195,6 +196,53 @@ pub(crate) async fn sync_restore(
     .map_err(text)?;
     *crate::vault::slot(&state) = Some(vault);
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn share_find(state: State<'_, AppState>, email: String) -> Reply<Person> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::find_person(&vault, &path, &email))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_add(
+    state: State<'_, AppState>,
+    kind: Root,
+    root: String,
+    person: Person,
+    editor: bool,
+) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::share(&vault, &path, kind, &root, &person, editor))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_members(state: State<'_, AppState>, share: String) -> Reply<Vec<Member>> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::members(&vault, &path, &share))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_remove(state: State<'_, AppState>, share: String, member: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::remove_member(&vault, &path, &share, &member))
+        .await?
+        .map_err(text)
+}
+
+/// Stops sharing our own item, or gives up one shared with us.
+#[tauri::command]
+pub(crate) async fn share_leave(state: State<'_, AppState>, share: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::leave(&vault, &path, &share))
+        .await?
+        .map_err(text)
 }
 
 /// Best effort, in the background: a slow or absent server never delays a session.

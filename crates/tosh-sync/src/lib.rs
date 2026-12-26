@@ -5,7 +5,9 @@
 
 mod client;
 mod oidc;
+mod share;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +18,7 @@ use tosh_core::{Data, Header, Vault, align_projects, merge, write_private};
 use client::Client;
 pub use client::{Activity, check_url};
 pub use oidc::{Login, Session, begin_sign_in};
+pub use share::{Member, Person, find_person, leave, members, remove_member, share};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,6 +29,10 @@ pub enum Error {
     /// The server's vault was made on another device.
     #[error("enter the master password of the vault on the server")]
     NeedsPassword,
+    #[error("the server does not have that; it may need updating")]
+    NotFound,
+    #[error("your sign-in provider did not give an email address, so sharing is unavailable")]
+    NoEmail,
     #[error("your sign-in has expired; sign in again")]
     SignInAgain,
     #[error("{0}")]
@@ -35,7 +42,7 @@ pub enum Error {
 }
 
 /// Stored beside the vault, encrypted with its key, since it holds the token.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     server: String,
     /// Empty when signed in with an account.
@@ -48,6 +55,9 @@ struct Settings {
     /// Contents and header as last agreed with the server.
     base: Data,
     header: Header,
+    /// Each share's contents as this device last agreed them.
+    #[serde(default)]
+    shares: BTreeMap<String, Data>,
 }
 
 #[derive(Serialize)]
@@ -231,6 +241,7 @@ pub fn connect(
             last_sync: 0,
             base,
             header: vault.header().clone(),
+            shares: BTreeMap::new(),
         };
         save(vault, path, &settings)?;
         settings
@@ -270,6 +281,7 @@ pub fn restore(
         last_sync: now(),
         base: vault.data().clone(),
         header: vault.header().clone(),
+        shares: BTreeMap::new(),
     };
     save(&vault, path, &settings)?;
     Ok(vault)
@@ -278,7 +290,25 @@ pub fn restore(
 pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
     let mut settings = settings(slot, path)?;
     let client = authorised(slot, path, &mut settings)?;
-    exchange(slot, path, &client, settings)
+    let account = settings.session.is_some();
+    let mut outcome = exchange(slot, path, &client, settings.clone())?;
+    if account {
+        let mut current = self::settings(slot, path)?;
+        match share::exchange(slot, path, &client, &mut current) {
+            // What arrived, and our key, belong in the personal vault too.
+            Ok(changed) => {
+                if changed {
+                    let again = exchange(slot, path, &client, current)?;
+                    outcome.conflicts += again.conflicts;
+                    outcome.changed = true;
+                }
+            }
+            // A server from before sharing, or a provider without emails.
+            Err(Error::NotFound | Error::NoEmail) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(outcome)
 }
 
 /// Reports a connection, if the user turned that on. The server can read it.
