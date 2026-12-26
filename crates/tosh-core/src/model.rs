@@ -104,6 +104,10 @@ pub struct SshKey {
     pub private_key: String,
     pub passphrase: Option<String>,
     pub public_key: String,
+    /// The shares from other people this key arrived through. Empty for a key
+    /// of our own, or one saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origin: Vec<String>,
 }
 
 /// A saved command, usable in any session.

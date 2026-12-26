@@ -492,6 +492,7 @@ fn add_key(
             private_key,
             passphrase,
             public_key,
+            origin: Vec::new(),
         });
         Ok(())
     })

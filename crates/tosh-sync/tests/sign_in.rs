@@ -15,7 +15,7 @@ use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use sha2::{Digest, Sha256};
-use tosh_core::{Auth, Data, Folder, Host, Project, Root, Vault, new_id};
+use tosh_core::{Auth, Data, Folder, Host, Project, Root, SshKey, Vault, new_id};
 use tosh_sync::{Credential, Error, Session, begin_sign_in};
 
 struct Provider {
@@ -514,6 +514,70 @@ fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
         assert_eq!(asha.labels(), ["web"], "moved from {from}");
         assert_eq!(ben.labels(), ["web"], "moved from {from}");
     }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_members_own_key_stays_theirs() {
+    let dir = std::env::temp_dir().join(format!("tosh-ownkey-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+
+    let asha = Device::new(&dir, &provider, &server, "asha");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    asha.update(|d| {
+        d.upsert_project(Project {
+            id: "work".into(),
+            name: "Work".into(),
+        });
+        d.upsert_folder(Folder {
+            id: "servers".into(),
+            project_id: "work".into(),
+            name: "servers".into(),
+            ..Default::default()
+        });
+        d.upsert_host(host("web", "servers"));
+    })
+    .unwrap();
+    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
+    ben.sync();
+
+    let mine = Auth::Key { key_id: "bens-key".into() };
+    ben.update(|d| {
+        d.keys.push(SshKey {
+            id: "bens-key".into(),
+            name: "Ben's".into(),
+            private_key: "private".into(),
+            passphrase: None,
+            public_key: "public".into(),
+            origin: Vec::new(),
+        });
+        d.hosts[0].auth = mine.clone();
+    })
+    .unwrap();
+    ben.sync();
+    asha.sync();
+    assert!(asha.data().keys.is_empty(), "nothing of Ben's reached Asha");
+    assert!(matches!(asha.data().hosts[0].auth, Auth::Password { .. }));
+
+    asha.update(|d| d.hosts[0].label = "renamed".into()).unwrap();
+    asha.sync();
+    ben.sync();
+    assert_eq!(ben.labels(), ["renamed"]);
+    assert!(ben.data().hosts[0].auth == mine);
+
+    let id = asha.data().shares[0].id.clone();
+    tosh_sync::leave(&asha.slot, &asha.sync, &id).unwrap();
+    ben.sync();
+    assert!(ben.labels().is_empty());
+    assert!(ben.data().keys.iter().any(|k| k.id == "bens-key"));
 
     std::fs::remove_dir_all(dir).unwrap();
 }

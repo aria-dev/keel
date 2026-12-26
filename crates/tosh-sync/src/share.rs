@@ -104,6 +104,17 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
     if !link.mine {
         let held = data.extract(&link);
         data.apply_share(&link, &held, &Data::default(), "");
+        // Also those no longer in use in it, say after we chose a key of our own.
+        let arrived: Vec<String> = data
+            .keys
+            .iter()
+            .filter(|k| k.origin == [link.id.as_str()])
+            .map(|k| k.id.clone())
+            .collect();
+        for key in arrived {
+            // Fails, rightly, if something else still uses the key.
+            let _ = data.delete_key(&key);
+        }
         let emptied = |p: &Project| {
             p.name == RECEIVED
                 && !data.folders.iter().any(|f| f.project_id == p.id)
@@ -220,7 +231,7 @@ fn update(
     let theirs = link.open(&remote.doc)?;
     let base = settings.shares.get(&link.id).filter(|_| link.editor);
     let (merged, agreed) = edit(slot, |d| {
-        let ours = d.extract(&link);
+        let ours = d.publishable(&link, settings.shares.get(&link.id), &theirs);
         // Without a common ancestor on this device, the share is the truth.
         let merged = base.map_or_else(|| theirs.clone(), |base| merge(base, &ours, &theirs).data);
         // The group or host exists, so it keeps its place.
