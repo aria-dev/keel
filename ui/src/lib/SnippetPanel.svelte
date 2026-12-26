@@ -1,17 +1,26 @@
 <script>
+  import ClipboardPaste from '@lucide/svelte/icons/clipboard-paste';
+  import Play from '@lucide/svelte/icons/play';
+  import { contextMenu } from './menu.svelte.js';
+
   let { snippets, oninsert, onmanage } = $props();
 
   let search = $state('');
   const matches = $derived(
     snippets.filter((s) => `${s.name} ${s.command}`.toLowerCase().includes(search.trim().toLowerCase())),
   );
+
+  const snippetItems = (snippet) => [
+    { label: 'Paste', icon: ClipboardPaste, run: () => oninsert(snippet.command, false) },
+    { label: 'Run', icon: Play, run: () => oninsert(snippet.command, true) },
+  ];
 </script>
 
 <aside>
   <input type="search" placeholder="Search snippets" bind:value={search} spellcheck="false" />
   <div class="list">
     {#each matches as snippet (snippet.id)}
-      <article>
+      <article {@attach contextMenu(() => snippetItems(snippet))}>
         <strong>{snippet.name}</strong>
         <code class="muted">{snippet.command}</code>
         <div class="actions">

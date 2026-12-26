@@ -9,4 +9,10 @@ serde.workspace = true
 tokio.workspace = true
 tosh-core.workspace = true
 tosh-ssh.workspace = true
+tosh-sync.workspace = true
 data-encoding = "2"
+webbrowser = "1"
+
+[dev-dependencies]
+# A paused clock for the flow-control tests.
+tokio = { workspace = true, features = ["test-util"] }

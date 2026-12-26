@@ -4,16 +4,25 @@
 #[cfg(target_os = "macos")]
 mod menu;
 mod sessions;
+mod sync;
 mod vault;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tauri::Manager;
+use tauri::webview::PageLoadEvent;
 
 pub(crate) struct AppState {
-    pub vault: vault::VaultSlot,
+    pub vault: Arc<vault::VaultSlot>,
     pub sessions: sessions::Sessions,
     pub vault_path: PathBuf,
+    pub sync_path: PathBuf,
+    /// Held during anything that may replace the sign-in token.
+    pub syncing: Arc<tokio::sync::Mutex<()>>,
+    /// A browser sign-in not yet used to set up sync.
+    pub signed_in: Arc<std::sync::Mutex<Option<tosh_sync::Session>>>,
+    pub sign_in_cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn run(context: tauri::Context) {
@@ -21,6 +30,16 @@ pub fn run(context: tauri::Context) {
     #[cfg(target_os = "macos")]
     let builder = builder.menu(menu::build).on_menu_event(menu::on_event);
     builder
+        .on_page_load(|webview, payload| {
+            // A reloaded page has lost its terminals, so their sessions are ended.
+            // The state is not there yet when the first page starts to load.
+            if payload.event() == PageLoadEvent::Started
+                && let Some(state) = webview.try_state::<AppState>()
+            {
+                let sessions = state.sessions.clone();
+                tauri::async_runtime::spawn(async move { sessions.close_all().await });
+            }
+        })
         .setup(|app| {
             let dir = data_dir(app.handle())?;
             std::fs::create_dir_all(&dir)?;
@@ -28,6 +47,10 @@ pub fn run(context: tauri::Context) {
                 vault: Default::default(),
                 sessions: Default::default(),
                 vault_path: dir.join("vault.json"),
+                sync_path: dir.join("sync.json"),
+                syncing: Default::default(),
+                signed_in: Default::default(),
+                sign_in_cancelled: Default::default(),
             });
             Ok(())
         })
@@ -55,8 +78,23 @@ pub fn run(context: tauri::Context) {
             vault::forget_host_key,
             sessions::ssh_connect,
             sessions::ssh_write,
+            sessions::ssh_ack,
             sessions::ssh_resize,
             sessions::ssh_close,
+            sync::sync_status,
+            sync::sync_connect,
+            sync::sync_now,
+            sync::sync_disconnect,
+            sync::sync_restore,
+            sync::sync_has_vault,
+            sync::sync_sign_out,
+            sync::sync_sign_in,
+            sync::sync_sign_in_cancel,
+            sync::share_find,
+            sync::share_add,
+            sync::share_members,
+            sync::share_remove,
+            sync::share_leave,
         ])
         .run(context)
         .expect("failed to start Tosh");

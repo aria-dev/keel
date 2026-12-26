@@ -1,0 +1,21 @@
+[package]
+name = "tosh-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+data-encoding = "2"
+getrandom = "0.3"
+# Verifying sign-in tokens. rust_crypto, not aws-lc, so it builds without CMake.
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+rand = "0.10"
+rsa = "0.10"

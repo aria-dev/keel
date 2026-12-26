@@ -2,6 +2,10 @@
   import { listen } from '@tauri-apps/api/event';
   import Braces from '@lucide/svelte/icons/braces';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
+  import ListX from '@lucide/svelte/icons/list-x';
+  import Sync from './Sync.svelte';
+  import { signOut, startSync, syncSoon } from './sync.svelte.js';
+  import { tick } from 'svelte';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import X from '@lucide/svelte/icons/x';
@@ -9,13 +13,15 @@
   import GroupForm from './GroupForm.svelte';
   import HostForm from './HostForm.svelte';
   import Hosts from './Hosts.svelte';
+  import ShareDrawer from './ShareDrawer.svelte';
   import Keys from './Keys.svelte';
+  import { closeMenu, contextMenu } from './menu.svelte.js';
   import Sidebar from './Sidebar.svelte';
   import SnippetPanel from './SnippetPanel.svelte';
   import Snippets from './Snippets.svelte';
   import Terminal from './Terminal.svelte';
 
-  let { onlock, locked } = $props();
+  let { onlock, onsignedout, locked } = $props();
 
   const SIDEBAR_KEY = 'tosh.sidebar-collapsed';
   const onMac = navigator.userAgent.includes('Macintosh');
@@ -31,15 +37,25 @@
   let nextTab = 0;
   let panel = $state(false);
   const terminals = {};
+  let sidebar = $state(), hosts = $state(), keys = $state(), snippets = $state();
+
+  let sharing = $state(null); // { kind: 'folder' | 'host', id, name }
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
-  async function reload() {
+  async function refresh() {
     tree = await api.tree();
     if (!tree.projects.some((p) => p.id === projectId)) projectId = tree.projects[0]?.id ?? '';
     if (!tree.folders.some((f) => f.id === folderId)) folderId = null;
   }
-  reload();
+  // Called after every change made here.
+  async function reload() {
+    await refresh();
+    syncSoon();
+  }
+  refresh();
+  // Changes from other devices only need a refresh, not another sync.
+  $effect(() => startSync(refresh, () => !locked));
 
   function toggleSidebar() {
     collapsed = !collapsed;
@@ -57,22 +73,92 @@
     if (view === id) view = tabs.at(-1)?.id ?? 'hosts';
   }
 
+  function closeOtherTabs(id) {
+    tabs = tabs.filter((t) => t.id === id);
+    if (view.startsWith('tab-')) view = id;
+  }
+
+  const tabItems = (id) => [
+    { label: 'Close', icon: X, run: () => closeTab(id) },
+    { label: 'Close others', icon: ListX, disabled: tabs.length < 2, run: () => closeOtherTabs(id) },
+  ];
+
   function closeActiveTab() {
     if (inTerminal && !locked) closeTab(view);
   }
 
-  // macOS sends ⌘W from the menu bar.
+  function stepTab(step) {
+    if (!tabs.length) return;
+    const at = tabs.findIndex((t) => t.id === view);
+    // From the vault, "next" starts at the first tab and "previous" at the last.
+    const to = at < 0 ? (step > 0 ? 0 : tabs.length - 1) : (at + step + tabs.length) % tabs.length;
+    view = tabs[to].id;
+  }
+
+  /** Switches to a screen and waits for it, so that its actions can be called. */
+  async function show(name) {
+    view = name;
+    await tick();
+  }
+
+  // The items of the macOS menu bar, by id.
+  const commands = {
+    'new-host': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      editing = { folder_id: folderId };
+    },
+    'new-group': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      await hosts.newGroup();
+    },
+    'new-project': async () => {
+      await show('hosts');
+      await sidebar.newProject();
+    },
+    'new-snippet': async () => {
+      await show('snippets');
+      snippets.edit();
+    },
+    'generate-key': async () => {
+      await show('keys');
+      await keys.generate();
+    },
+    'import-ssh-config': async () => {
+      if (!projectId) return;
+      await show('hosts');
+      await hosts.importConfig();
+    },
+    'close-tab': closeActiveTab,
+    'toggle-sidebar': () => !inTerminal && toggleSidebar(),
+    'toggle-snippets': () => inTerminal && (panel = !panel),
+    'go-hosts': () => show('hosts'),
+    'go-keys': () => show('keys'),
+    'go-snippets': () => show('snippets'),
+    'go-sync': () => show('sync'),
+    'previous-tab': () => stepTab(-1),
+    'next-tab': () => stepTab(1),
+    lock: () => onlock(),
+  };
+
+  function runCommand(id) {
+    if (locked) return;
+    // An open form or question is finished first, so nothing typed in it is lost.
+    if (id !== 'lock' && id !== 'close-tab' && document.querySelector('.backdrop')) return;
+    closeMenu();
+    commands[id]?.();
+  }
+
   $effect(() => {
-    const listening = listen('close-tab', closeActiveTab);
+    const listening = listen('menu', (event) => runCommand(event.payload));
     return () => listening.then((stop) => stop());
   });
 
-  // Elsewhere it is Ctrl+Shift+W, because the shell needs plain Ctrl+W.
+  // macOS has these in the menu bar. Elsewhere they need Shift, because the shell uses plain Ctrl.
   function shortcut(event) {
-    if (locked) return;
-    let action;
-    if (event.ctrlKey && event.shiftKey && event.code === 'KeyW') action = closeActiveTab;
-    else if (event.code === 'KeyB' && (onMac ? event.metaKey : event.ctrlKey && event.shiftKey)) action = toggleSidebar;
+    if (locked || onMac || !event.ctrlKey || !event.shiftKey) return;
+    const action = { KeyW: closeActiveTab, KeyB: toggleSidebar }[event.code];
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -86,7 +172,7 @@
   <header>
     <button class={['tab', 'home', { on: !inTerminal }]} onclick={() => (view = 'hosts')}><LayoutGrid size={15} />Vault</button>
     {#each tabs as tab (tab.id)}
-      <div class={['tab', { on: view === tab.id }]}>
+      <div class={['tab', { on: view === tab.id }]} {@attach contextMenu(() => tabItems(tab.id))}>
         <button class="name" onclick={() => (view = tab.id)}>
           <span class={['state', tab.state]}><SquareTerminal size={15} /></span>{tab.host.label}
         </button>
@@ -108,6 +194,7 @@
   <div class="layout">
     {#if !inTerminal}
       <Sidebar
+        bind:this={sidebar}
         {tree}
         bind:projectId
         {collapsed}
@@ -117,21 +204,24 @@
         onproject={() => (folderId = null)}
         onchanged={reload}
         {onlock}
+        onsignout={async () => (await signOut()) && onsignedout()}
       />
     {/if}
 
     <main>
-      {#if view === 'keys'}
-        <Keys keys={tree.keys} onchanged={reload} />
+      {#if view === 'sync'}
+        <Sync fingerprint={tree.fingerprint} onchanged={reload} />
+      {:else if view === 'keys'}
+        <Keys bind:this={keys} keys={tree.keys} onchanged={reload} />
       {:else if view === 'snippets'}
-        <Snippets snippets={tree.snippets} onchanged={reload} />
+        <Snippets bind:this={snippets} snippets={tree.snippets} onchanged={reload} />
       {:else if view === 'hosts'}
-        <Hosts {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
+        <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {/if}
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->
       {#each tabs as tab (tab.id)}
-        <Terminal bind:this={terminals[tab.id]} host={tab.host} active={view === tab.id} onstate={(s) => (tab.state = s)} />
+        <Terminal bind:this={terminals[tab.id]} host={tab.host} active={view === tab.id} onstate={(s) => (tab.state = s)} onclose={() => closeTab(tab.id)} />
       {/each}
     </main>
 
@@ -150,8 +240,19 @@
     group={editingGroup}
     folders={tree.folders.filter((f) => f.project_id === projectId)}
     keys={tree.keys}
+    shares={tree.shares}
     onclose={() => (editingGroup = null)}
     onsaved={() => { editingGroup = null; reload(); }}
+  />
+{/if}
+
+{#if sharing}
+  <ShareDrawer
+    item={sharing}
+    share={tree.shares.find((s) => s.root === sharing.id)}
+    fingerprint={tree.fingerprint}
+    onclose={() => (sharing = null)}
+    onchanged={refresh}
   />
 {/if}
 
@@ -161,6 +262,7 @@
     {projectId}
     folders={tree.folders.filter((f) => f.project_id === projectId)}
     keys={tree.keys}
+    shares={tree.shares}
     onclose={() => (editing = null)}
     onsaved={() => { editing = null; reload(); }}
   />

@@ -1,18 +1,24 @@
 //! Data model and encrypted storage. No networking, no UI.
 
 mod crypto;
+mod merge;
 mod model;
+mod share;
 mod vault;
 
-pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, Snippet, SshKey, new_id};
-pub use vault::Vault;
+pub use merge::{Merged, align_projects, merge};
+pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, SCHEMA, Snippet, SshKey, new_id};
+pub use share::{Identity, Link, Root, fingerprint};
+pub use vault::{Header, Remote, Vault, write_private};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("wrong password or recovery key")]
     WrongSecret,
-    #[error("the vault file is damaged or from a newer version of Tosh")]
+    #[error("the vault file is damaged")]
     Corrupt,
+    #[error("this was saved by a newer version of Tosh; update the app to open it")]
+    Newer,
     #[error("a vault already exists")]
     AlreadyExists,
     #[error("{0}")]

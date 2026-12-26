@@ -15,7 +15,7 @@ pub(crate) fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn slot(state: &AppState) -> MutexGuard<'_, Option<Vault>> {
+pub(crate) fn slot(state: &AppState) -> MutexGuard<'_, Option<Vault>> {
     state.vault.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -58,6 +58,8 @@ pub(crate) fn vault_status(state: State<'_, AppState>) -> Status {
 
 #[tauri::command]
 pub(crate) async fn vault_create(state: State<'_, AppState>, password: String) -> Reply<String> {
+    // Settings left by an earlier vault are unreadable with a new key.
+    tosh_sync::disconnect(&state.sync_path).map_err(text)?;
     let path = state.vault_path.clone();
     let (vault, recovery) = blocking(move || {
         let (mut vault, recovery) = Vault::create(&path, &password)?;
@@ -108,6 +110,20 @@ pub(crate) struct Tree {
     hosts: Vec<HostView>,
     keys: Vec<KeyView>,
     snippets: Vec<Snippet>,
+    shares: Vec<ShareView>,
+    /// What others compare before sharing with this person.
+    fingerprint: Option<String>,
+}
+
+/// A share without its key.
+#[derive(Serialize)]
+struct ShareView {
+    id: String,
+    kind: tosh_core::Root,
+    root: String,
+    owner: String,
+    mine: bool,
+    editor: bool,
 }
 
 /// A group without its saved password.
@@ -205,6 +221,23 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
             hosts: hosts.collect(),
             keys: keys.collect(),
             snippets: data.snippets.clone(),
+            shares: data
+                .shares
+                .iter()
+                .map(|l| ShareView {
+                    id: l.id.clone(),
+                    kind: l.kind,
+                    root: l.root.clone(),
+                    owner: l.owner.clone(),
+                    mine: l.mine,
+                    editor: l.editor,
+                })
+                .collect(),
+            fingerprint: data
+                .identity
+                .as_ref()
+                .and_then(|i| i.public_key().ok())
+                .and_then(|k| tosh_core::fingerprint(&k).ok()),
         })
     })
 }

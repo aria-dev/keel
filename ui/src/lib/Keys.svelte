@@ -8,6 +8,8 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
+  import { needsPassphrase } from './key-text.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { keys, onchanged } = $props();
 
@@ -45,7 +47,8 @@
         try {
           await api.importKey(file.name, text, null);
         } catch (e) {
-          if (!importing) {
+          // Only a locked key is worth showing: any other file's text stays off screen.
+          if (!importing && needsPassphrase(text)) {
             [name, privateKey, passphrase, importing] = [file.name, text, '', true];
           }
           throw e;
@@ -75,7 +78,7 @@
     importFiles(picker.files).then(() => (picker.value = ''));
   }
 
-  async function generate() {
+  export async function generate() {
     const chosen = await ask('Name for the new Ed25519 key');
     if (chosen) await attempt(() => api.generateKey(chosen));
   }
@@ -99,6 +102,12 @@
       await attempt(() => api.deleteKey(key.id));
     }
   }
+
+  const keyItems = (key) => [
+    { label: 'Copy public key', icon: Copy, run: () => copy(key) },
+    SEPARATOR,
+    { label: 'Delete', icon: Trash, danger: true, run: () => remove(key) },
+  ];
 </script>
 
 <section
@@ -126,7 +135,7 @@
     </form>
   {/if}
   {#each keys as key (key.id)}
-    <article class="card">
+    <article class="card" {@attach contextMenu(() => keyItems(key))}>
       <div class="main">
         <span class="badge" style:background={colour(key.id)}><KeyRound size={20} /></span>
         <span class="text"><strong>{key.name}</strong><span class="muted mono">{key.public_key}</span></span>

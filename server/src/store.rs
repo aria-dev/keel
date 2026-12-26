@@ -1,0 +1,568 @@
+//! Accounts and their data as plain files: one encrypted vault per account,
+//! its earlier versions, an activity log, and shared documents. Nothing here can
+//! decrypt a vault or a share.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const HISTORY: u64 = 20;
+/// Disk for one vault's versions. Fewer than `HISTORY` are kept of a large one.
+const VAULT_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+const ACCOUNT: &str = "oidc-";
+
+pub struct Store(PathBuf);
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Stored {
+    pub revision: u64,
+    pub vault: Option<String>,
+}
+
+/// What a signed-in account publishes so that others can share with it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Profile {
+    pub public_key: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// Who may see a share.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Share {
+    pub owner: String,
+    /// By account, the owner included.
+    pub members: BTreeMap<String, Member>,
+}
+
+/// Name and email are as they were when the key was sealed for this member.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Member {
+    pub name: String,
+    pub email: String,
+    pub editor: bool,
+    pub sealed_key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Document {
+    pub revision: u64,
+    pub doc: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Activity {
+    pub at: u64,
+    pub host: String,
+    pub address: String,
+    pub username: String,
+    pub device: String,
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let dir = dir.into();
+        private_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    /// Creates an account and returns its token. Only a hash is kept.
+    pub fn add_user(&self, name: &str) -> io::Result<String> {
+        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+        if name.is_empty() || name.len() > 32 || !name.chars().all(valid) {
+            return Err(invalid("use 1-32 characters: a-z, 0-9, - and _"));
+        }
+        if name.starts_with(ACCOUNT) {
+            return Err(invalid("names starting with oidc- are used for sign-in accounts"));
+        }
+        let mut users = self.users()?;
+        if users.contains_key(name) {
+            return Err(invalid("that user already exists"));
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| invalid(&e.to_string()))?;
+        let token = BASE32_NOPAD.encode(&raw).to_ascii_lowercase();
+        users.insert(name.into(), hash(&token));
+        self.save_users(&users)?;
+        Ok(token)
+    }
+
+    /// Ends the account's access. Its data is kept.
+    pub fn remove_user(&self, name: &str) -> io::Result<()> {
+        let mut users = self.users()?;
+        users.remove(name).ok_or_else(|| invalid("no such user"))?;
+        self.save_users(&users)
+    }
+
+    /// The data folder name for a signed-in account, created on first use. It
+    /// comes from the provider's subject, which never changes, not from a name.
+    pub fn account(&self, issuer: &str, subject: &str, name: &str) -> io::Result<String> {
+        let digest = hash(&format!("{issuer}\n{subject}"));
+        let id = format!("{ACCOUNT}{}", &digest[..32]);
+        let dir = self.dir(&id);
+        let label = dir.join("name");
+        if fs::read_to_string(&label).ok().as_deref() != Some(name) {
+            private_dir(&dir)?;
+            private().write(true).truncate(true).open(label)?.write_all(name.as_bytes())?;
+        }
+        Ok(id)
+    }
+
+    /// Signed-in accounts as (folder, username), for whoever runs the server.
+    pub fn accounts(&self) -> io::Result<Vec<(String, String)>> {
+        let entries = match fs::read_dir(self.0.join("users")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let id = entry?.file_name().to_string_lossy().into_owned();
+            if id.starts_with(ACCOUNT) {
+                let name = fs::read_to_string(self.dir(&id).join("name")).unwrap_or_default();
+                found.push((id, name));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    pub fn user_for(&self, token: &str) -> io::Result<Option<String>> {
+        let wanted = hash(token);
+        Ok(self.users()?.into_iter().find(|(_, h)| *h == wanted).map(|(n, _)| n))
+    }
+
+    pub fn load(&self, user: &str) -> io::Result<Stored> {
+        match fs::read(self.dir(user).join("vault.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Stored::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Saves if `base` is still current, returning the new revision. Callers
+    /// must not run two saves at once.
+    pub fn save(&self, user: &str, base: u64, vault: String) -> io::Result<Option<u64>> {
+        if revision_of(&self.dir(user).join("vault.json"))?.unwrap_or(0) != base {
+            return Ok(None);
+        }
+        let next = Stored {
+            revision: base + 1,
+            vault: Some(vault),
+        };
+        let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
+        save_version(&self.dir(user), "vault.json", next.revision, &bytes)?;
+        // The vault is saved by now, so failing to tidy must not report otherwise.
+        if let Err(e) = trim_history(&self.dir(user).join("history"), next.revision, VAULT_HISTORY_BYTES) {
+            eprintln!("could not trim vault history: {e}");
+        }
+        Ok(Some(next.revision))
+    }
+
+    pub(crate) fn profile(&self, account: &str) -> io::Result<Option<Profile>> {
+        read_json(&self.dir(account).join("profile.json"))
+    }
+
+    pub(crate) fn save_profile(&self, account: &str, profile: &Profile) -> io::Result<()> {
+        let bytes = serde_json::to_vec(profile).map_err(io::Error::other)?;
+        replace(&self.dir(account).join("profile.json"), &bytes)
+    }
+
+    /// Every published profile as (account, profile).
+    pub(crate) fn profiles(&self) -> io::Result<Vec<(String, Profile)>> {
+        let mut found = Vec::new();
+        for (id, _) in self.accounts()? {
+            if let Some(profile) = self.profile(&id)? {
+                found.push((id, profile));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Share `id`, which callers must have checked is safe as a file name.
+    pub(crate) fn share(&self, id: &str) -> io::Result<Option<Share>> {
+        read_json(&self.share_dir(id).join("share.json"))
+    }
+
+    pub(crate) fn shares(&self) -> io::Result<Vec<(String, Share)>> {
+        self.shares_in("shares")
+    }
+
+    fn shares_in(&self, folder: &str) -> io::Result<Vec<(String, Share)>> {
+        let entries = match fs::read_dir(self.0.join(folder)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let id = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(share) = read_json(&self.0.join(folder).join(&id).join("share.json"))? {
+                found.push((id, share));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found)
+    }
+
+    /// Whether `id` was ever used: a deleted share keeps its id.
+    pub(crate) fn share_taken(&self, id: &str) -> io::Result<bool> {
+        Ok(self.share(id)?.is_some() || self.0.join("deleted-shares").join(id).try_exists()?)
+    }
+
+    pub(crate) fn create_share(&self, id: &str, share: &Share, doc: &Document) -> io::Result<()> {
+        private_dir(&self.share_dir(id))?;
+        self.save_document(id, doc)?;
+        // Last: a share exists once this file does.
+        self.save_share(id, share)
+    }
+
+    pub(crate) fn save_share(&self, id: &str, share: &Share) -> io::Result<()> {
+        let bytes = serde_json::to_vec(share).map_err(io::Error::other)?;
+        replace(&self.share_dir(id).join("share.json"), &bytes)
+    }
+
+    pub(crate) fn document(&self, id: &str) -> io::Result<Option<Document>> {
+        read_json(&self.share_dir(id).join("doc.json"))
+    }
+
+    pub(crate) fn document_revision(&self, id: &str) -> io::Result<Option<u64>> {
+        revision_of(&self.share_dir(id).join("doc.json"))
+    }
+
+    pub(crate) fn save_document(&self, id: &str, doc: &Document) -> io::Result<()> {
+        let bytes = serde_json::to_vec(doc).map_err(io::Error::other)?;
+        save_version(&self.share_dir(id), "doc.json", doc.revision, &bytes)
+    }
+
+    /// Moves the share aside rather than deleting it, without its old versions.
+    pub(crate) fn delete_share(&self, id: &str) -> io::Result<()> {
+        let deleted = self.0.join("deleted-shares");
+        private_dir(&deleted)?;
+        fs::rename(self.share_dir(id), deleted.join(id))?;
+        match fs::remove_dir_all(deleted.join(id).join("history")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes room for `need` more bytes of documents belonging to `owner`, who
+    /// may use `cap`. Deleted shares go first, then old versions, oldest first.
+    /// `false` if the current documents alone leave no room; nothing is removed
+    /// then. `replacing` is the share whose document is about to be overwritten.
+    /// A replacement no larger than that document (`need` is twice its size) is
+    /// always let in, so that an owner already over `cap` can still shrink.
+    pub(crate) fn make_room(&self, owner: &str, replacing: Option<&str>, need: u64, cap: u64) -> io::Result<bool> {
+        let mut kept = need;
+        let mut grows = true;
+        // (is a live share's history, when written, size, file)
+        let mut spare = Vec::new();
+        for (folder, live) in [("deleted-shares", false), ("shares", true)] {
+            for (id, share) in self.shares_in(folder)? {
+                if share.owner != owner {
+                    continue;
+                }
+                let dir = self.0.join(folder).join(&id);
+                let mut add = |path: PathBuf| -> io::Result<()> {
+                    if let Some((size, written)) = size_of(&path)? {
+                        spare.push((live, written, size, path));
+                    }
+                    Ok(())
+                };
+                if !live {
+                    add(dir.join("doc.json"))?;
+                } else {
+                    let size = size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
+                    if replacing == Some(id.as_str()) {
+                        grows = need / 2 > size;
+                    } else {
+                        kept += size;
+                    }
+                }
+                match fs::read_dir(dir.join("history")) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            add(entry?.path())?;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if kept > cap && grows {
+            return Ok(false);
+        }
+        let mut total = kept + spare.iter().map(|(_, _, size, _)| size).sum::<u64>();
+        spare.sort();
+        for (_, _, size, path) in spare {
+            if total <= cap {
+                break;
+            }
+            fs::remove_file(&path)?;
+            total -= size;
+            // With its document gone, a deleted share needs no record of who
+            // owned it. The folder stays, so that the id is never used again.
+            if path.parent().and_then(Path::parent) == Some(&*self.0.join("deleted-shares")) {
+                fs::remove_file(path.with_file_name("share.json"))?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn share_dir(&self, id: &str) -> PathBuf {
+        self.0.join("shares").join(id)
+    }
+
+    pub fn record(&self, user: &str, activity: &Activity) -> io::Result<()> {
+        let dir = self.dir(user);
+        private_dir(&dir)?;
+        let path = dir.join("activity.jsonl");
+        if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+            fs::rename(&path, dir.join("activity.old.jsonl"))?;
+        }
+        let mut line = serde_json::to_vec(activity).map_err(io::Error::other)?;
+        line.push(b'\n');
+        private().append(true).open(path)?.write_all(&line)
+    }
+
+    pub fn activity(&self, user: &str) -> io::Result<String> {
+        match fs::read_to_string(self.dir(user).join("activity.jsonl")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            other => other,
+        }
+    }
+
+    fn dir(&self, user: &str) -> PathBuf {
+        self.0.join("users").join(user)
+    }
+
+    fn users(&self) -> io::Result<BTreeMap<String, String>> {
+        match fs::read(self.0.join("users.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn save_users(&self, users: &BTreeMap<String, String>) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(users).map_err(io::Error::other)?;
+        replace(&self.0.join("users.json"), &bytes)
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn hash(token: &str) -> String {
+    HEXLOWER.encode(&Sha256::digest(token.as_bytes()))
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn size_of(path: &Path) -> io::Result<Option<(u64, SystemTime)>> {
+    match fs::metadata(path) {
+        Ok(found) => Ok(Some((found.len(), found.modified()?))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The revision of a saved vault or document, without reading all of it: we
+/// write that field first.
+fn revision_of(path: &Path) -> io::Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Only {
+        revision: u64,
+    }
+    let mut start = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => file.take(64).read_to_end(&mut start)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let quick = start.strip_prefix(br#"{"revision":"#).and_then(|rest| {
+        let end = rest.iter().position(|b| *b == b',')?;
+        std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    });
+    match quick {
+        Some(revision) => Ok(Some(revision)),
+        // Laid out some other way, say edited by hand.
+        None => Ok(read_json::<Only>(path)?.map(|o| o.revision)),
+    }
+}
+
+/// Writes `file` in `dir` and keeps a copy among the last versions in `history/`.
+fn save_version(dir: &Path, file: &str, revision: u64, bytes: &[u8]) -> io::Result<()> {
+    let history = dir.join("history");
+    private_dir(&history)?;
+    replace(&history.join(format!("{revision}.json")), bytes)?;
+    replace(&dir.join(file), bytes)?;
+    if let Some(old) = revision.checked_sub(HISTORY) {
+        // Already gone is fine.
+        let _ = fs::remove_file(history.join(format!("{old}.json")));
+    }
+    Ok(())
+}
+
+/// Removes versions before `current`, keeping the newest that fit in `cap` bytes
+/// along with it. The current one is kept whatever its size.
+fn trim_history(history: &Path, current: u64, cap: u64) -> io::Result<()> {
+    let version = |revision: u64| history.join(format!("{revision}.json"));
+    let mut total = size_of(&version(current))?.map_or(0, |(size, _)| size);
+    for revision in (current.saturating_sub(HISTORY - 1)..current).rev() {
+        let Some((size, _)) = size_of(&version(revision))? else {
+            continue;
+        };
+        total = total.saturating_add(size);
+        if total > cap {
+            fs::remove_file(version(revision))?;
+        }
+    }
+    Ok(())
+}
+
+fn private() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Writes beside the target and renames, so a crash cannot truncate it.
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = private().write(true).truncate(true).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("tosh-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        (dir.clone(), Store::new(dir).unwrap())
+    }
+
+    fn add(store: &Store, id: &str, owner: &str, length: usize) {
+        let share = Share {
+            owner: owner.into(),
+            members: BTreeMap::new(),
+        };
+        let doc = Document {
+            revision: 1,
+            doc: "x".repeat(length),
+        };
+        store.create_share(id, &share, &doc).unwrap();
+    }
+
+    #[test]
+    fn an_owner_over_the_cap_loses_deleted_copies_then_history_then_is_refused() {
+        let (dir, store) = scratch("cap");
+        add(&store, "old", "me", 1000);
+        add(&store, "live", "me", 1000);
+        add(&store, "theirs", "you", 1000);
+        store.delete_share("old").unwrap();
+        assert!(!dir.join("deleted-shares/old/history").exists());
+        let deleted = dir.join("deleted-shares/old/doc.json");
+        let history = dir.join("shares/live/history/1.json");
+
+        // Room for all of it: nothing goes.
+        assert!(store.make_room("me", None, 100, 10_000).unwrap());
+        assert!(deleted.exists() && history.exists());
+        // Too big however much is removed: refused, and nothing goes.
+        assert!(!store.make_room("me", None, 3000, 3000).unwrap());
+        assert!(deleted.exists() && history.exists());
+        assert!(store.make_room("me", None, 100, 2500).unwrap());
+        assert!(!deleted.exists() && history.exists());
+        // Its record goes with it, but the id stays taken.
+        assert!(!deleted.with_file_name("share.json").exists());
+        assert!(store.share_taken("old").unwrap());
+        assert!(store.make_room("me", None, 100, 1500).unwrap());
+        assert!(!history.exists() && dir.join("shares/live/doc.json").exists());
+        // The document being replaced does not count.
+        assert!(store.make_room("me", Some("live"), 1400, 1500).unwrap());
+        assert!(dir.join("shares/theirs/history/1.json").exists());
+        assert!(store.share_taken("old").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_owner_already_over_the_cap_may_shrink_but_not_grow() {
+        let (dir, store) = scratch("over");
+        add(&store, "one", "me", 1000);
+        add(&store, "two", "me", 1000);
+        let size = fs::metadata(dir.join("shares/one/doc.json")).unwrap().len();
+        let fits = |replacing, new| store.make_room("me", replacing, 2 * new, 500).unwrap();
+
+        assert!(!fits(None, 10));
+        assert!(!fits(Some("one"), size + 1));
+        assert!(fits(Some("one"), size));
+        assert!(fits(Some("one"), 10));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_vault_versions_are_dropped_by_size_but_never_the_current_one() {
+        let (dir, store) = scratch("history");
+        for base in 0..5 {
+            store.save("me", base, "x".repeat(1000)).unwrap().unwrap();
+        }
+        let history = dir.join("users/me/history");
+        let kept = || (1..=5).filter(|r| history.join(format!("{r}.json")).exists()).collect::<Vec<u64>>();
+        assert_eq!(kept(), [1, 2, 3, 4, 5]);
+        trim_history(&history, 5, 3500).unwrap();
+        assert_eq!(kept(), [3, 4, 5]);
+        trim_history(&history, 5, 10).unwrap();
+        assert_eq!(kept(), [5]);
+        assert_eq!(store.load("me").unwrap().revision, 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_revision_is_read_from_the_start_of_the_file() {
+        let (dir, _) = scratch("revision");
+        let path = dir.join("doc.json");
+        assert_eq!(revision_of(&path).unwrap(), None);
+        // The rest is never looked at, so need not even be complete.
+        fs::write(&path, br#"{"revision":42,"doc":"cut off"#).unwrap();
+        assert_eq!(revision_of(&path).unwrap(), Some(42));
+        fs::write(&path, br#"{ "doc": "d", "revision": 7 }"#).unwrap();
+        assert_eq!(revision_of(&path).unwrap(), Some(7));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

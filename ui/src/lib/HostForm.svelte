@@ -6,7 +6,7 @@
   import SessionFields from './SessionFields.svelte';
   import { inherited } from './inherit.js';
 
-  let { host, projectId, folders, keys, onclose, onsaved } = $props();
+  let { host, projectId, folders, keys, shares, onclose, onsaved } = $props();
 
   // The form works on a copy taken when it opens.
   const initial = untrack(() => $state.snapshot(host));
@@ -22,7 +22,7 @@
   let keyId = $state(initial.key_id ?? '');
   let error = $state('');
 
-  const defaults = $derived(inherited(folders, folderId));
+  const defaults = $derived(inherited(folders, folderId, shares, initial.id));
 
   function path(folder) {
     const parent = folders.find((f) => f.id === folder.parent_id);

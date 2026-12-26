@@ -1,7 +1,7 @@
 <script>
   import X from '@lucide/svelte/icons/x';
 
-  let { title, error, onclose, onsave, children } = $props();
+  let { title, error, action = 'Save', busy = false, onclose, onsave, children } = $props();
 
   function submit(event) {
     event.preventDefault();
@@ -20,8 +20,8 @@
     {@render children()}
     {#if error}<p class="error">{error}</p>{/if}
     <div class="actions">
-      <button type="button" onclick={onclose}>Cancel</button>
-      <button class="primary">Save</button>
+      <button type="button" onclick={onclose}>{action ? 'Cancel' : 'Close'}</button>
+      {#if action}<button class="primary" disabled={busy}>{busy ? 'Working…' : action}</button>{/if}
     </div>
   </form>
 </div>

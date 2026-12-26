@@ -1,13 +1,16 @@
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, crypto};
+use crate::{Error, Identity, Link, Result, crypto};
+
+/// Version of the vault contents written by this build.
+pub const SCHEMA: u32 = 2;
 
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
     /// Version of the contents, used to upgrade older vaults.
@@ -18,16 +21,20 @@ pub struct Data {
     pub keys: Vec<SshKey>,
     pub known_hosts: Vec<KnownHost>,
     pub snippets: Vec<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Link>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
 }
 
 /// A group of hosts inside a project. Folders nest.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: String,
     pub project_id: String,
@@ -46,7 +53,7 @@ pub struct Folder {
     pub tmux: Option<bool>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Host {
     pub id: String,
     pub project_id: String,
@@ -63,7 +70,7 @@ pub struct Host {
     pub tmux: Option<bool>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Auth {
     /// Use the group's choice; with none, the same as `Auto`.
@@ -90,7 +97,7 @@ pub struct Effective {
     pub tmux: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: String,
     pub name: String,
@@ -100,14 +107,14 @@ pub struct SshKey {
 }
 
 /// A saved command, usable in any session.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snippet {
     pub id: String,
     pub name: String,
     pub command: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnownHost {
     pub address: String,
     pub port: u16,
@@ -115,12 +122,95 @@ pub struct KnownHost {
 }
 
 impl Data {
+    /// Whether `id` is the group or host of a share someone else gave us.
+    fn received_root(&self, id: &str) -> bool {
+        self.shares.iter().any(|l| !l.mine && l.root == id)
+    }
+
+    /// The root of the share from someone else that the item `id`, filed in
+    /// `parent`, is part of.
+    fn received_share<'a>(&'a self, id: &'a str, parent: Option<&'a str>) -> Option<&'a str> {
+        let (mut id, mut next) = (id, parent);
+        for _ in 0..=self.folders.len() {
+            if self.received_root(id) {
+                return Some(id);
+            }
+            let folder = self.folders.iter().find(|f| Some(f.id.as_str()) == next)?;
+            (id, next) = (&folder.id, folder.parent_id.as_deref());
+        }
+        None
+    }
+
+    /// Whose share the item `id`, filed in `parent`, was received through.
+    fn received_from(&self, id: &str, parent: Option<&str>) -> Option<&str> {
+        let root = self.received_share(id, parent)?;
+        self.shares.iter().find(|l| !l.mine && l.root == root).map(|l| l.owner.as_str())
+    }
+
+    /// Whatever this change took away from the person who shared it with us
+    /// stops inheriting: its address is still theirs, so our groups' credentials
+    /// must not be sent to it, now or after later moves. It is given the sign-in
+    /// that left with it, or else the automatic one. Moving between shares of
+    /// the same person changes nothing.
+    pub(crate) fn seal_departures(&mut self, before: &Data) {
+        let unset = |auth: Option<&Auth>| matches!(auth, None | Some(Auth::Inherit));
+        let folder_left = |f: &Folder| {
+            let was = before.folders.iter().find(|b| b.id == f.id);
+            let was = was.and_then(|b| before.received_from(&b.id, b.parent_id.as_deref()));
+            was.is_some() && was != self.received_from(&f.id, f.parent_id.as_deref())
+        };
+        let host_left = |h: &Host| {
+            let was = before.hosts.iter().find(|b| b.id == h.id);
+            let was = was.and_then(|b| before.received_from(&b.id, b.folder_id.as_deref()));
+            was.is_some() && was != self.received_from(&h.id, h.folder_id.as_deref())
+        };
+        // Copied out, as they are read while the vault is rewritten below.
+        let gone: Vec<Folder> = self.folders.iter().filter(|f| folder_left(f)).cloned().collect();
+        let carried = |start: &Option<String>| {
+            let mut next = start.clone();
+            for _ in 0..gone.len() {
+                let Some(folder) = gone.iter().find(|f| Some(&f.id) == next.as_ref()) else {
+                    break;
+                };
+                if let Some(auth) = folder.auth.as_ref().filter(|a| !unset(Some(a))) {
+                    return auth.clone();
+                }
+                next.clone_from(&folder.parent_id);
+            }
+            Auth::Auto
+        };
+        let folders: Vec<(&String, Auth)> = gone
+            .iter()
+            .filter(|f| unset(f.auth.as_ref()))
+            .map(|f| (&f.id, carried(&f.parent_id)))
+            .collect();
+        let hosts: Vec<(String, Auth)> = self
+            .hosts
+            .iter()
+            .filter(|h| unset(Some(&h.auth)) && host_left(h))
+            .map(|h| (h.id.clone(), carried(&h.folder_id)))
+            .collect();
+        for folder in &mut self.folders {
+            if let Some((_, auth)) = folders.iter().find(|(id, _)| **id == folder.id) {
+                folder.auth = Some(auth.clone());
+            }
+        }
+        for host in &mut self.hosts {
+            if let Some((_, auth)) = hosts.iter().find(|(id, _)| *id == host.id) {
+                host.auth = auth.clone();
+            }
+        }
+    }
+
     /// The host's own values win, then its group's, then each parent group's.
+    /// Sign-in details do not cross into something shared with us: its owner
+    /// chose the address, so our groups' credentials must not be sent to it.
     pub fn effective(&self, host: &Host) -> Effective {
         let mut username = host.username.clone();
         let mut port = host.port;
         let mut auth = host.auth.clone();
         let (mut mosh, mut tmux) = (host.mosh, host.tmux);
+        let mut sealed = self.received_root(&host.id);
         let mut next = host.folder_id.as_deref();
         // Bounded in case of a damaged file with a loop.
         for _ in 0..self.folders.len() {
@@ -133,9 +223,10 @@ impl Data {
             port = port.or(folder.port);
             mosh = mosh.or(folder.mosh);
             tmux = tmux.or(folder.tmux);
-            if matches!(auth, Auth::Inherit) {
+            if !sealed && matches!(auth, Auth::Inherit) {
                 auth = folder.auth.clone().unwrap_or_default();
             }
+            sealed |= self.received_root(&folder.id);
             next = folder.parent_id.as_deref();
         }
         if matches!(auth, Auth::Inherit) {
@@ -159,8 +250,8 @@ impl Data {
                     host.auth = Auth::Inherit;
                 }
             }
-            self.schema = 1;
         }
+        self.schema = self.schema.max(SCHEMA);
     }
 
     pub fn upsert_project(&mut self, project: Project) {

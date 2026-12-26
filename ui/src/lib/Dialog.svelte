@@ -10,9 +10,16 @@
     if (value.trim()) settle(value.trim());
   }
   const focus = (node) => node.focus();
+
+  // Taken in the capture phase, so Escape does not also close what is underneath.
+  function escape(event) {
+    if (event.key !== 'Escape' || !dialog.current) return;
+    event.stopPropagation();
+    settle(null);
+  }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && dialog.current && settle(null)} />
+<svelte:window onkeydowncapture={escape} />
 
 {#if dialog.current}
   <div class="backdrop">

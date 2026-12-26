@@ -1,17 +1,46 @@
 <script>
   import { FitAddon } from '@xterm/addon-fit';
   import { Terminal } from '@xterm/xterm';
+  import ClipboardPaste from '@lucide/svelte/icons/clipboard-paste';
+  import Copy from '@lucide/svelte/icons/copy';
+  import Eraser from '@lucide/svelte/icons/eraser';
+  import TextSelect from '@lucide/svelte/icons/text-select';
+  import X from '@lucide/svelte/icons/x';
   import { untrack } from 'svelte';
   import { api } from './api.js';
+  import { decodeBase64 } from './base64.js';
   import { confirm } from './dialog.svelte.js';
+  import { acknowledger } from './flow.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
   import { clipboardAction } from './terminal-keys.js';
 
-  let { host, active, onstate } = $props();
+  let { host, active, onstate, onclose } = $props();
 
   let element;
   let terminal;
   let fit;
   let retry = () => {};
+  let connected = () => false;
+  let note = () => {};
+
+  async function paste() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && connected()) terminal.paste(text);
+    } catch {
+      // The webview refused, or its paste prompt was dismissed. The keyboard shortcut still works.
+    }
+    terminal.focus();
+  }
+
+  const menuItems = () => [
+    { label: 'Copy', icon: Copy, disabled: !terminal.hasSelection(), run: () => navigator.clipboard.writeText(terminal.getSelection()) },
+    { label: 'Paste', icon: ClipboardPaste, disabled: !connected(), run: paste },
+    { label: 'Select all', icon: TextSelect, run: () => terminal.selectAll() },
+    { label: 'Clear', icon: Eraser, run: () => terminal.clear() },
+    SEPARATOR,
+    { label: 'Close tab', icon: X, run: onclose },
+  ];
 
   /** Connects again in the same terminal, keeping its scrollback. */
   export function reconnect() {
@@ -20,13 +49,15 @@
 
   /** Types a command into the shell, and presses Enter if `run` is set. */
   export function insert(command, run) {
-    // paste() keeps a multi-line command together in shells that support it.
-    terminal.paste(command);
-    if (run) terminal.input('\r');
+    // Not queued: it must not run later, or turn into the Enter that reconnects.
+    if (!connected()) note('Not connected.');
+    else {
+      // paste() keeps a multi-line command together in shells that support it.
+      terminal.paste(command);
+      if (run) terminal.input('\r');
+    }
     terminal.focus();
   }
-
-  const bytes = (base64) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
 
   function start() {
     terminal = new Terminal({
@@ -54,6 +85,7 @@
     fit.fit();
 
     let sessionId = null;
+    connected = () => !!sessionId;
     let disposed = false;
     // Keystrokes are sent one after another so they cannot arrive out of order.
     let queue = Promise.resolve();
@@ -66,17 +98,20 @@
     });
     terminal.onResize(({ cols, rows }) => sessionId && api.resize(sessionId, cols, rows));
 
-    const note = (text) => terminal.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
+    note = (text) => terminal.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
     const fail = (text) => {
       note(`${text} Press Enter to reconnect.`);
       closed = true;
       onstate('closed');
     };
 
-    function onMessage(event) {
+    function onMessage(event, flow) {
       if (disposed) return;
-      if (event.kind === 'output') terminal.write(bytes(event.data));
-      else {
+      if (event.kind === 'output') {
+        const bytes = decodeBase64(event.data);
+        // Called once xterm has processed the bytes, which lets more be read.
+        terminal.write(bytes, () => flow.consumed(bytes.length));
+      } else {
         sessionId = null;
         fail(event.exit_code == null ? 'Connection closed.' : `Session ended with code ${event.exit_code}.`);
       }
@@ -84,13 +119,23 @@
 
     async function connect(trust = null) {
       const { cols, rows } = terminal;
-      const result = await api.connect(host.id, cols, rows, trust, onMessage);
+      // The session can end before the call that reports it open has returned.
+      let ended = false;
+      const flow = acknowledger();
+      const result = await api.connect(host.id, cols, rows, trust, (event) => {
+        ended ||= event.kind === 'closed';
+        onMessage(event, flow);
+      });
       if (disposed) {
         if (result.status === 'ok') api.close(result.session_id);
         return;
       }
       if (result.status === 'ok') {
+        if (ended) return;
         sessionId = result.session_id;
+        const id = sessionId;
+        // A lost acknowledgement is covered by the next, or by the app's own timeout.
+        flow.attach((consumed) => api.ack(id, consumed).catch(() => {}));
         onstate('open');
         api.resize(sessionId, terminal.cols, terminal.rows);
         if (active) terminal.focus();
@@ -128,7 +173,8 @@
     };
     start();
 
-    const observer = new ResizeObserver(() => element.clientWidth && fit.fit());
+    // Hidden tabs are left alone: each one fits when it is activated.
+    const observer = new ResizeObserver(() => active && element.clientWidth && fit.fit());
     observer.observe(element);
 
     return () => {
@@ -146,7 +192,7 @@
   });
 </script>
 
-<div class={['terminal', { hidden: !active }]} bind:this={element}></div>
+<div class={['terminal', { hidden: !active }]} bind:this={element} {@attach contextMenu(menuItems)}></div>
 
 <style>
   .terminal { position: absolute; inset: 8px 4px 4px 12px; }

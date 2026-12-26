@@ -5,3 +5,6 @@ ui/dist/
 apps/*/gen/
 dist/
 .claude/
+server/docker/.env
+web/releases/
+ui/.env

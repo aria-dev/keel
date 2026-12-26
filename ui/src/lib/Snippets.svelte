@@ -6,13 +6,14 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { confirm } from './dialog.svelte.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { snippets, onchanged } = $props();
 
   let editing = $state(null); // { id, name, command }
   let error = $state('');
 
-  const edit = (snippet) => {
+  export const edit = (snippet) => {
     error = '';
     editing = { id: snippet?.id ?? null, name: snippet?.name ?? '', command: snippet?.command ?? '' };
   };
@@ -30,10 +31,21 @@
 
   async function remove(snippet) {
     if (!(await confirm(`Delete snippet "${snippet.name}"?`, snippet.command))) return;
-    await api.deleteSnippet(snippet.id);
-    if (editing?.id === snippet.id) editing = null;
-    await onchanged();
+    error = '';
+    try {
+      await api.deleteSnippet(snippet.id);
+      if (editing?.id === snippet.id) editing = null;
+      await onchanged();
+    } catch (e) {
+      error = String(e);
+    }
   }
+
+  const snippetItems = (snippet) => [
+    { label: 'Edit', icon: Pencil, run: () => edit(snippet) },
+    SEPARATOR,
+    { label: 'Delete', icon: Trash, danger: true, run: () => remove(snippet) },
+  ];
 </script>
 
 <section>
@@ -41,6 +53,7 @@
     <h2>Snippets</h2>
     <button class="primary" onclick={() => edit()}><Plus size={15} />New snippet</button>
   </header>
+  {#if error && !editing}<p class="error">{error}</p>{/if}
   {#if editing}
     <form class="editor" onsubmit={submit}>
       <label>Name <input bind:value={editing.name} required /></label>
@@ -54,7 +67,7 @@
   {/if}
   <div class="grid">
     {#each snippets as snippet (snippet.id)}
-      <article class="card">
+      <article class="card" {@attach contextMenu(() => snippetItems(snippet))}>
         <button class="main" onclick={() => edit(snippet)}>
           <span class="badge" style:background={colour(snippet.id)}><Braces size={20} /></span>
           <span class="text"><strong>{snippet.name}</strong><span class="muted mono">{snippet.command}</span></span>

@@ -11,7 +11,7 @@ pub type Key = Zeroizing<[u8; 32]>;
 
 const AAD: &[u8] = b"tosh-vault-v1";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sealed {
     nonce: String,
     data: String,

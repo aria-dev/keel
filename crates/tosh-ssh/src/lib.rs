@@ -16,10 +16,13 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::mpsc;
+pub use zeroize::Zeroizing;
 
 /// Attaches to the same tmux session every time, creating it if needed.
 const TMUX: &str = "tmux -u new-session -A -s tosh";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The largest piece of output in one event.
+const EVENT_LIMIT: usize = 32 * 1024;
 
 pub struct Target {
     pub address: String,
@@ -40,10 +43,10 @@ pub enum Credential {
         identity_files: Vec<PathBuf>,
         use_agent: bool,
     },
-    Password(String),
+    Password(Zeroizing<String>),
     Key {
-        private_key: String,
-        passphrase: Option<String>,
+        private_key: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
     },
 }
 
@@ -182,7 +185,9 @@ async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mp
     let (mut reader, writer) = channel.split();
 
     let (input_tx, mut input_rx) = mpsc::channel::<Input>(256);
-    let (event_tx, event_rx) = mpsc::channel::<Event>(256);
+    // Unread events stop the reading below, which leaves russh's receive window
+    // unreturned and so stops the server. Kept short to bound what is held.
+    let (event_tx, event_rx) = mpsc::channel::<Event>(32);
 
     // Reading and writing run separately so a large paste cannot stall output.
     let writing = tokio::spawn(async move {
@@ -201,11 +206,14 @@ async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mp
 
     tokio::spawn(async move {
         let mut exit_code = None;
-        while let Some(message) = reader.wait().await {
+        'reading: while let Some(message) = reader.wait().await {
             match message {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                    if event_tx.send(Event::Output(data.to_vec())).await.is_err() {
-                        break;
+                    // russh joins output that waited, up to its whole window.
+                    for piece in data.chunks(EVENT_LIMIT) {
+                        if event_tx.send(Event::Output(piece.to_vec())).await.is_err() {
+                            break 'reading;
+                        }
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
@@ -242,12 +250,13 @@ async fn authenticate(
     credential: Credential,
 ) -> Result<bool, Error> {
     let result = match credential {
-        Credential::Password(password) => handle.authenticate_password(user, password).await?,
+        Credential::Password(password) => handle.authenticate_password(user, password.as_str()).await?,
         Credential::Key {
             private_key,
             passphrase,
         } => {
-            let key = decode_secret_key(&private_key, passphrase.as_deref()).map_err(|_| Error::BadKey)?;
+            let passphrase = passphrase.as_ref().map(|p| p.as_str());
+            let key = decode_secret_key(&private_key, passphrase).map_err(|_| Error::BadKey)?;
             return with_key(handle, &user, key).await;
         }
         Credential::Auto {
@@ -259,7 +268,7 @@ async fn authenticate(
             }
             for file in identity_files {
                 // Missing and passphrase-protected files are skipped; the agent may hold them.
-                let Ok(text) = std::fs::read_to_string(file) else {
+                let Ok(text) = std::fs::read_to_string(file).map(Zeroizing::new) else {
                     continue;
                 };
                 let Ok(key) = decode_secret_key(&text, None) else {
