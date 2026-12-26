@@ -162,6 +162,7 @@ fn an_account_signs_in_syncs_and_can_be_cut_off() {
     assert!(elsewhere.is_err());
 
     let sync = path("sync.json");
+    assert!(!tosh_sync::has_vault(&server, Credential::Account(&mut session)).unwrap());
     tosh_sync::connect(&slot, &sync, &server, Credential::Account(&mut session), None, false).unwrap();
     // Each sync refreshes, so the replaced refresh token must have been saved.
     tosh_sync::sync(&slot, &sync).unwrap();
@@ -190,6 +191,14 @@ fn an_account_signs_in_syncs_and_can_be_cut_off() {
     assert!(matches!(tosh_sync::sync(&slot, &sync), Err(Error::SignInAgain)));
     tosh_sync::sign_in_again(&slot, &sync, sign_in(&provider, &server)).unwrap();
     tosh_sync::sync(&slot, &sync).unwrap();
+
+    // A new device is told there is a vault to unlock.
+    assert!(tosh_sync::has_vault(&server, Credential::Account(&mut sign_in(&provider, &server))).unwrap());
+
+    // Signing out leaves nothing behind on this device.
+    tosh_sync::sign_out(&slot, &path("vault.json"), &sync).unwrap();
+    assert!(slot.lock().unwrap().is_none());
+    assert!(!path("vault.json").exists() && !sync.exists());
 
     std::fs::remove_dir_all(dir).unwrap();
 }

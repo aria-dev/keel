@@ -2,7 +2,13 @@
 <script>
   import { api } from './api.js';
 
-  let { server = $bindable(''), token = $bindable(''), account = $bindable(''), error = $bindable('') } = $props();
+  let {
+    server = $bindable(''),
+    token = $bindable(''),
+    account = $bindable(''),
+    error = $bindable(''),
+    onsignedin,
+  } = $props();
 
   let waiting = $state(false);
   // A sign-in belongs to the server it was made for.
@@ -20,6 +26,7 @@
       signedInTo = target;
       account = await api.syncSignIn(target);
       token = '';
+      await onsignedin?.();
     } catch (e) {
       error = String(e);
     } finally {
@@ -35,6 +42,6 @@
   <p class="muted">Finish signing in in your browser…</p>
   <button type="button" onclick={api.syncSignInCancel}>Cancel</button>
 {:else}
-  <button type="button" onclick={signIn}>Sign in with your account</button>
+  <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in with your account</button>
   <label>Or paste a token <input type="password" bind:value={token} autocomplete="off" /></label>
 {/if}

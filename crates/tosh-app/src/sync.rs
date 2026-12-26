@@ -132,6 +132,48 @@ pub(crate) async fn sync_disconnect(state: State<'_, AppState>) -> Reply<()> {
     tosh_sync::disconnect(&state.sync_path).map_err(text)
 }
 
+/// Asked on first launch, after signing in and before there is a vault here.
+#[tauri::command]
+pub(crate) async fn sync_has_vault(state: State<'_, AppState>, server: String, token: String) -> Reply<bool> {
+    let signed_in = Arc::clone(&state.signed_in);
+    exclusive(&state, move || {
+        let mut session = pending(&signed_in);
+        tosh_sync::has_vault(&server, credential(&token, &mut session)?)
+    })
+    .await?
+    .map_err(text)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum SignedOut {
+    Ok,
+    /// Nothing was removed: the latest changes could not be uploaded.
+    Unsynced { reason: String },
+}
+
+/// Uploads what is pending, ends the sessions and removes the vault from this
+/// device. `discard` goes ahead even if the upload fails.
+#[tauri::command]
+pub(crate) async fn sync_sign_out(state: State<'_, AppState>, discard: bool) -> Reply<SignedOut> {
+    let (vault, vault_path, path) = (Arc::clone(&state.vault), state.vault_path.clone(), state.sync_path.clone());
+    let signed_in = Arc::clone(&state.signed_in);
+    let result = exclusive(&state, move || {
+        if !discard && let Err(error) = tosh_sync::sync(&vault, &path) {
+            return Ok(SignedOut::Unsynced { reason: error.to_string() });
+        }
+        tosh_sync::sign_out(&vault, &vault_path, &path)?;
+        *pending(&signed_in) = None;
+        Ok(SignedOut::Ok)
+    })
+    .await?
+    .map_err(text)?;
+    if matches!(result, SignedOut::Ok) {
+        state.sessions.close_all().await;
+    }
+    Ok(result)
+}
+
 /// Creates this device's vault from the one on the server.
 #[tauri::command]
 pub(crate) async fn sync_restore(

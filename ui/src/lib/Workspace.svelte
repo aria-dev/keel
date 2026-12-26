@@ -2,8 +2,9 @@
   import { listen } from '@tauri-apps/api/event';
   import Braces from '@lucide/svelte/icons/braces';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
+  import ListX from '@lucide/svelte/icons/list-x';
   import Sync from './Sync.svelte';
-  import { startSync, syncSoon } from './sync.svelte.js';
+  import { signOut, startSync, syncSoon } from './sync.svelte.js';
   import { tick } from 'svelte';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
@@ -13,12 +14,13 @@
   import HostForm from './HostForm.svelte';
   import Hosts from './Hosts.svelte';
   import Keys from './Keys.svelte';
+  import { closeMenu, contextMenu } from './menu.svelte.js';
   import Sidebar from './Sidebar.svelte';
   import SnippetPanel from './SnippetPanel.svelte';
   import Snippets from './Snippets.svelte';
   import Terminal from './Terminal.svelte';
 
-  let { onlock, locked } = $props();
+  let { onlock, onsignedout, locked } = $props();
 
   const SIDEBAR_KEY = 'tosh.sidebar-collapsed';
   const onMac = navigator.userAgent.includes('Macintosh');
@@ -34,7 +36,7 @@
   let nextTab = 0;
   let panel = $state(false);
   const terminals = {};
-  let sidebar, hosts, keys, snippets;
+  let sidebar = $state(), hosts = $state(), keys = $state(), snippets = $state();
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
@@ -67,6 +69,16 @@
     tabs = tabs.filter((t) => t.id !== id);
     if (view === id) view = tabs.at(-1)?.id ?? 'hosts';
   }
+
+  function closeOtherTabs(id) {
+    tabs = tabs.filter((t) => t.id === id);
+    if (view.startsWith('tab-')) view = id;
+  }
+
+  const tabItems = (id) => [
+    { label: 'Close', icon: X, run: () => closeTab(id) },
+    { label: 'Close others', icon: ListX, disabled: tabs.length < 2, run: () => closeOtherTabs(id) },
+  ];
 
   function closeActiveTab() {
     if (inTerminal && !locked) closeTab(view);
@@ -131,6 +143,7 @@
     if (locked) return;
     // An open form or question is finished first, so nothing typed in it is lost.
     if (id !== 'lock' && id !== 'close-tab' && document.querySelector('.backdrop')) return;
+    closeMenu();
     commands[id]?.();
   }
 
@@ -156,7 +169,7 @@
   <header>
     <button class={['tab', 'home', { on: !inTerminal }]} onclick={() => (view = 'hosts')}><LayoutGrid size={15} />Vault</button>
     {#each tabs as tab (tab.id)}
-      <div class={['tab', { on: view === tab.id }]}>
+      <div class={['tab', { on: view === tab.id }]} {@attach contextMenu(() => tabItems(tab.id))}>
         <button class="name" onclick={() => (view = tab.id)}>
           <span class={['state', tab.state]}><SquareTerminal size={15} /></span>{tab.host.label}
         </button>
@@ -188,6 +201,7 @@
         onproject={() => (folderId = null)}
         onchanged={reload}
         {onlock}
+        onsignout={async () => (await signOut()) && onsignedout()}
       />
     {/if}
 
@@ -204,7 +218,7 @@
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->
       {#each tabs as tab (tab.id)}
-        <Terminal bind:this={terminals[tab.id]} host={tab.host} active={view === tab.id} onstate={(s) => (tab.state = s)} />
+        <Terminal bind:this={terminals[tab.id]} host={tab.host} active={view === tab.id} onstate={(s) => (tab.state = s)} onclose={() => closeTab(tab.id)} />
       {/each}
     </main>
 

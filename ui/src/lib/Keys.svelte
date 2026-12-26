@@ -8,6 +8,7 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { keys, onchanged } = $props();
 
@@ -99,6 +100,12 @@
       await attempt(() => api.deleteKey(key.id));
     }
   }
+
+  const keyItems = (key) => [
+    { label: 'Copy public key', icon: Copy, run: () => copy(key) },
+    SEPARATOR,
+    { label: 'Delete', icon: Trash, danger: true, run: () => remove(key) },
+  ];
 </script>
 
 <section
@@ -126,7 +133,7 @@
     </form>
   {/if}
   {#each keys as key (key.id)}
-    <article class="card">
+    <article class="card" {@attach contextMenu(() => keyItems(key))}>
       <div class="main">
         <span class="badge" style:background={colour(key.id)}><KeyRound size={20} /></span>
         <span class="text"><strong>{key.name}</strong><span class="muted mono">{key.public_key}</span></span>

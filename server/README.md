@@ -1,6 +1,6 @@
 # Sync server
 
-Stores one encrypted vault per account. It cannot read hosts, keys or passwords;
+Stores one encrypted vault per account, and documents shared between accounts. It cannot read hosts, keys or passwords;
 devices merge changes themselves and the server refuses uploads based on a stale copy.
 
 ## Deploy
@@ -16,13 +16,15 @@ It listens on the host's Tailscale address, port 8787.
 
 ## Docker, behind a reverse proxy
 
+On the host, with the repository checked out:
+
 ```sh
-./server/build-linux.sh
-cp dist/tosh-server server/docker/
+cp server/docker/.env.example server/docker/.env   # then fill it in
+docker compose -f server/docker/compose.yml up -d --build
 ```
 
-Copy `server/docker/` to the host, fill in `.env` from `.env.example`, run
-`docker compose up -d --build`, and route your HTTPS hostname to `http://tosh-server:8787`.
+Route your HTTPS hostname to `http://tosh-server:8787`. For a Traefik that uses the file
+provider, `server/docker/add-route.sh <dynamic.yml> <hostname>` does that.
 
 ## Accounts
 
@@ -36,7 +38,23 @@ sudo -u tosh tosh-server activity <name>      # connection log, if the device se
 sudo -u tosh tosh-server accounts             # signed-in accounts and their folders
 ```
 
-Then in Tosh open **Sync**, or on a new device choose **I already use Tosh on another device**.
+Then in Tosh open **Sync**, or on a new device sign in on the first screen: Tosh asks for your master password if the account has a vault, and creates one if not.
+
+## Sharing
+
+Accounts signed in through OIDC can share encrypted documents (`/v1/me`, `/v1/people`,
+`/v1/shares`); token accounts get 403. Devices encrypt each document and seal its key for
+every member, so the server only holds ciphertext.
+
+- **The identity provider must control emails.** People are found by the `email` claim, and
+  `email_verified` is not checked. Do not let users set or change their own email, or they
+  can receive shares meant for someone else.
+- Public keys are handed out by this server, so sharing trusts it not to swap them.
+- Removing a member stops their access here, but not their copy of the key or of what they
+  already downloaded.
+- `/v1/people?email=` puts an email address in the URL: check what your proxy logs.
+- Shares live in `shares/<id>/` with their last 20 versions. Deleted ones are moved to
+  `deleted-shares/`; remove them by hand if you must.
 
 ## What is stored
 

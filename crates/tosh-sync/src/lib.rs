@@ -115,6 +115,19 @@ pub fn disconnect(path: &Path) -> Result<(), Error> {
     }
 }
 
+/// Removes the account and its data from this device. The server keeps its
+/// copy; sync first, or changes made since the last sync are lost.
+pub fn sign_out(slot: &Slot, vault_path: &Path, path: &Path) -> Result<(), Error> {
+    let mut guard = lock(slot);
+    let settings = load(guard.as_ref().ok_or(Error::Locked)?, path)?;
+    if let Some(session) = &settings.session {
+        session.revoke();
+    }
+    std::fs::remove_file(vault_path).map_err(|e| Error::Vault(e.into()))?;
+    *guard = None;
+    disconnect(path)
+}
+
 /// How a device proves which account it is.
 pub enum Credential<'a> {
     Token(&'a str),
@@ -227,6 +240,11 @@ pub fn connect(
         changed: outcome.changed || synced.changed,
         conflicts: synced.conflicts,
     })
+}
+
+/// Whether the account already has a vault, which decides what first launch asks for.
+pub fn has_vault(server: &str, mut credential: Credential) -> Result<bool, Error> {
+    Ok(credential.client(server)?.download()?.vault.is_some())
 }
 
 /// Sets up a new device from the vault on the server.

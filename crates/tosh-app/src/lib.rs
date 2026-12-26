@@ -74,6 +74,8 @@ pub fn run(context: tauri::Context) {
             sync::sync_now,
             sync::sync_disconnect,
             sync::sync_restore,
+            sync::sync_has_vault,
+            sync::sync_sign_out,
             sync::sync_sign_in,
             sync::sync_sign_in_cancel,
         ])

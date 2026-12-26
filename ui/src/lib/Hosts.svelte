@@ -1,5 +1,9 @@
 <script>
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Copy from '@lucide/svelte/icons/copy';
+  import CopyPlus from '@lucide/svelte/icons/copy-plus';
+  import FingerprintPattern from '@lucide/svelte/icons/fingerprint-pattern';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
   import Folder from '@lucide/svelte/icons/folder';
   import Grip from '@lucide/svelte/icons/grip-vertical';
   import FolderPlus from '@lucide/svelte/icons/folder-plus';
@@ -8,11 +12,14 @@
   import Plus from '@lucide/svelte/icons/plus';
   import Search from '@lucide/svelte/icons/search';
   import Server from '@lucide/svelte/icons/server';
+  import SquareTerminal from '@lucide/svelte/icons/square-terminal';
+  import Terminal from '@lucide/svelte/icons/terminal';
   import Trash from '@lucide/svelte/icons/trash-2';
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
   import { inherited } from './inherit.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { tree, projectId, folderId = $bindable(), onopen, onedit, oneditgroup, onchanged } = $props();
 
@@ -47,17 +54,24 @@
       ),
   );
 
-  function target(host) {
+  // Who and where a host connects, after what it inherits from its groups.
+  function endpoint(host) {
     const defaults = inherited(folders, host.folder_id);
-    const username = host.username || defaults.username;
-    const port = host.port ?? defaults.port ?? 22;
+    return { username: host.username || defaults.username, port: host.port ?? defaults.port ?? 22 };
+  }
+
+  function target(host) {
+    const { username, port } = endpoint(host);
     return `${username ? `${username}@` : ''}${host.address}${port === 22 ? '' : `:${port}`}`;
   }
   const count = (id) => tree.hosts.filter((h) => h.folder_id === id).length;
 
-  export async function newGroup() {
+  export async function newGroup(parent = folderId) {
     const name = await ask('New group');
-    if (name) await api.saveFolder({ id: null, project_id: projectId, parent_id: folderId, name }).then(onchanged);
+    if (!name) return;
+    await api.saveFolder({ id: null, project_id: projectId, parent_id: parent, name });
+    folderId = parent; // Shows the new group.
+    await onchanged();
   }
 
   async function removeGroup(group) {
@@ -81,6 +95,74 @@
       say(String(e));
     }
   }
+
+  // Quoted for the shell it will be pasted into, since names can come from other devices.
+  const quoted = (text) => (/^[\w.@:%+=/-]+$/.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`);
+
+  function sshCommand(host) {
+    const { username, port } = endpoint(host);
+    const destination = `${username ? `${username}@` : ''}${host.address}`;
+    return ['ssh', port !== 22 && `-p ${port}`, destination.startsWith('-') && '--', quoted(destination)].filter(Boolean).join(' ');
+  }
+
+  async function copyText(text, what) {
+    try {
+      await navigator.clipboard.writeText(text);
+      say(`Copied ${what}.`);
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  // A saved password never reaches the UI, so such a host cannot be copied from here.
+  async function duplicate(host) {
+    const { id, auth_kind: kind, key_id, label, ...fields } = $state.snapshot(host);
+    try {
+      await api.saveHost({ ...fields, id: null, label: `${label} copy`, auth: kind === 'key' ? { kind, key_id } : { kind } });
+      await onchanged();
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  async function forgetKey(host) {
+    const detail = 'You will be asked to check the fingerprint again on the next connection.';
+    if (!(await confirm(`Forget the host key of "${host.label}"?`, detail, 'Forget'))) return;
+    try {
+      await api.forgetHostKey(host.id);
+      await onchanged();
+      say('Host key forgotten.');
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  const hostItems = (host) => [
+    { label: 'Connect', icon: SquareTerminal, run: () => onopen(host) },
+    { label: 'Edit', icon: Pencil, run: () => onedit(host) },
+    host.auth_kind !== 'password' && { label: 'Duplicate', icon: CopyPlus, run: () => duplicate(host) },
+    SEPARATOR,
+    { label: 'Copy address', icon: Copy, run: () => copyText(host.address, 'the address') },
+    { label: 'Copy ssh command', icon: Terminal, run: () => copyText(sshCommand(host), 'the ssh command') },
+    SEPARATOR,
+    { label: 'Forget host key', icon: FingerprintPattern, run: () => forgetKey(host) },
+    { label: 'Delete', icon: Trash, danger: true, run: () => removeHost(host) },
+  ];
+
+  const groupItems = (group) => [
+    { label: 'Open', icon: FolderOpen, run: () => (folderId = group.id) },
+    { label: 'New host here', icon: Plus, run: () => onedit({ folder_id: group.id }) },
+    { label: 'New subgroup', icon: FolderPlus, run: () => newGroup(group.id) },
+    { label: 'Group settings', icon: Pencil, run: () => oneditgroup(group) },
+    SEPARATOR,
+    { label: 'Delete', icon: Trash, danger: true, run: () => removeGroup(group) },
+  ];
+
+  const viewItems = () => [
+    { label: 'New host', icon: Plus, disabled: !projectId, run: () => onedit({ folder_id: folderId }) },
+    { label: 'New group', icon: FolderPlus, disabled: !projectId, run: () => newGroup() },
+    { label: 'Import SSH config', icon: Import, disabled: !projectId, run: importConfig },
+  ];
 
   // Drag and drop, started from a card's handle.
   let dragged = $state(null); // { kind: 'host' | 'group', id }
@@ -200,12 +282,12 @@
     </form>
     <div class="toolbar">
       <button class="primary" disabled={!projectId} onclick={() => onedit({ folder_id: folderId })}><Plus size={15} />New host</button>
-      <button disabled={!projectId} onclick={newGroup}><FolderPlus size={15} />New group</button>
+      <button disabled={!projectId} onclick={() => newGroup()}><FolderPlus size={15} />New group</button>
       <button disabled={!projectId} onclick={importConfig}><Import size={15} />Import SSH config</button>
     </div>
   </div>
 
-  <div class="body">
+  <div class="body" {@attach contextMenu(viewItems)}>
     {#if notice}<p class="muted">{notice}</p>{/if}
     {#if folderId}
       <div class="trail">
@@ -235,6 +317,7 @@
             ondragover={(e) => dragOver(e, 'group', group.id)}
             ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget) && (over = null)}
             ondrop={(e) => drop(e, 'group', group.id)}
+            {@attach contextMenu(() => groupItems(group))}
           >
             {@render handle('group', group.id, group.name)}
             <button class="main" onclick={() => (folderId = group.id)}>
@@ -257,6 +340,7 @@
             ondragover={(e) => dragOver(e, 'host', host.id)}
             ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget) && (over = null)}
             ondrop={(e) => drop(e, 'host', host.id)}
+            {@attach contextMenu(() => hostItems(host))}
           >
             {#if !term}{@render handle('host', host.id, host.label)}{/if}
             <button class="main" onclick={() => onopen(host)}>

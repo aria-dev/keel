@@ -29,12 +29,30 @@ pub struct Session {
     pub name: String,
     client_id: String,
     token_endpoint: String,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
     refresh_token: String,
     access_token: String,
     expires_at: u64,
 }
 
 impl Session {
+    /// Tells the provider to forget this device's sign-in. Best effort: signing
+    /// out must work offline, where the token then simply expires unused.
+    pub(crate) fn revoke(&self) {
+        let Some(endpoint) = &self.revocation_endpoint else {
+            return;
+        };
+        let _ = agent()
+            .post(endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(query(&[
+                ("client_id", &self.client_id),
+                ("token", &self.refresh_token),
+                ("token_type_hint", "refresh_token"),
+            ]));
+    }
+
     pub(crate) fn access_token(&self) -> &str {
         &self.access_token
     }
@@ -82,6 +100,7 @@ pub struct Login {
     server: String,
     client_id: String,
     token_endpoint: String,
+    revocation_endpoint: Option<String>,
     redirect: String,
     state: String,
     verifier: String,
@@ -122,6 +141,7 @@ pub fn begin_sign_in(server: &str) -> Result<Login, Error> {
     struct Discovery {
         authorization_endpoint: String,
         token_endpoint: String,
+        revocation_endpoint: Option<String>,
     }
 
     let server = check_url(server)?;
@@ -134,6 +154,9 @@ pub fn begin_sign_in(server: &str) -> Result<Login, Error> {
     // These come from the network: only ever open or call web addresses.
     check_url(&discovery.authorization_endpoint)?;
     check_url(&discovery.token_endpoint)?;
+    if let Some(endpoint) = &discovery.revocation_endpoint {
+        check_url(endpoint)?;
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| failed(format!("cannot listen for the browser: {e}")))?;
     let port = listener.local_addr().map_err(|e| failed(e.to_string()))?.port();
@@ -152,6 +175,9 @@ pub fn begin_sign_in(server: &str) -> Result<Login, Error> {
             ("state", &state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
+            // Always ask who is signing in, so that after signing out the
+            // browser does not quietly sign the same person back in.
+            ("prompt", "login"),
         ])
     );
     Ok(Login {
@@ -159,6 +185,7 @@ pub fn begin_sign_in(server: &str) -> Result<Login, Error> {
         server,
         client_id: provider.client_id,
         token_endpoint: discovery.token_endpoint,
+        revocation_endpoint: discovery.revocation_endpoint,
         redirect,
         state,
         verifier,
@@ -195,6 +222,7 @@ impl Login {
             subject: identity.sub,
             client_id: self.client_id,
             token_endpoint: self.token_endpoint,
+            revocation_endpoint: self.revocation_endpoint,
             refresh_token,
             access_token: tokens.access_token,
             expires_at: now() + tokens.expires_in,

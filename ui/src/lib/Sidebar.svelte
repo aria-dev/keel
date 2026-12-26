@@ -1,6 +1,8 @@
 <script>
   import KeyRound from '@lucide/svelte/icons/key-round';
+  import LogIn from '@lucide/svelte/icons/log-in';
   import Lock from '@lucide/svelte/icons/lock';
+  import LogOut from '@lucide/svelte/icons/log-out';
   import PanelLeftClose from '@lucide/svelte/icons/panel-left-close';
   import PanelLeftOpen from '@lucide/svelte/icons/panel-left-open';
   import Pencil from '@lucide/svelte/icons/pencil';
@@ -12,10 +14,11 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
+  import { contextMenu } from './menu.svelte.js';
   import { setAutoLock, settings } from './settings.svelte.js';
   import { sync } from './sync.svelte.js';
 
-  let { tree, projectId = $bindable(), collapsed, view, ontoggle, onview, onproject, onchanged, onlock } = $props();
+  let { tree, projectId = $bindable(), collapsed, view, ontoggle, onview, onproject, onchanged, onlock, onsignout } = $props();
 
   const project = $derived(tree.projects.find((p) => p.id === projectId));
 
@@ -38,10 +41,16 @@
     onproject();
     await onchanged();
   }
+
+  const projectItems = () => [
+    { label: 'New project', icon: Plus, run: newProject },
+    project && { label: 'Rename project', icon: Pencil, run: renameProject },
+    project && { label: 'Delete project', icon: Trash, danger: true, run: removeProject },
+  ];
 </script>
 
 <aside class={{ collapsed }}>
-  <div class="project">
+  <div class="project" {@attach contextMenu(projectItems)}>
     {#if collapsed}
       <button class="ghost" title="Project: {project?.name ?? 'none'}" onclick={ontoggle}>
         <span class="badge" style:background={colour(projectId || 'none')}>{project?.name[0]?.toUpperCase() ?? '?'}</span>
@@ -89,6 +98,15 @@
     </label>
   {/if}
   <button class="item" title="Lock" onclick={onlock}><Lock size={17} />{#if !collapsed}Lock{/if}</button>
+  {#if sync.status}
+    <button class="item" title="Sign out{sync.status.account ? ` (${sync.status.account})` : ''}" onclick={onsignout}>
+      <LogOut size={17} />{#if !collapsed}Sign out{/if}
+    </button>
+  {:else}
+    <button class="item" title="Sign in" onclick={() => onview('sync')}>
+      <LogIn size={17} />{#if !collapsed}Sign in{/if}
+    </button>
+  {/if}
   <button class="item" title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onclick={ontoggle}>
     {#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} />Collapse{/if}
   </button>

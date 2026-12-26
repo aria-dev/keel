@@ -1,7 +1,9 @@
 <script>
   import { api } from './lib/api.js';
+  import ContextMenu from './lib/ContextMenu.svelte';
   import Dialog from './lib/Dialog.svelte';
   import { settle } from './lib/dialog.svelte.js';
+  import { suppressNativeMenu } from './lib/menu.svelte.js';
   import { settings } from './lib/settings.svelte.js';
   import Unlock from './lib/Unlock.svelte';
   import Workspace from './lib/Workspace.svelte';
@@ -16,6 +18,12 @@
     settle(null);
     await api.lock(false);
     status = 'locked';
+  }
+
+  function signedOut() {
+    settle(null);
+    idle = false;
+    status = 'missing';
   }
 
   async function lockIfIdle() {
@@ -49,11 +57,11 @@
   }
 </script>
 
-<svelte:window ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} />
+<svelte:window ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} oncontextmenu={suppressNativeMenu} />
 
 {#if status === 'unlocked'}
   <div class="workspace" inert={idle}>
-    <Workspace onlock={lock} locked={idle} />
+    <Workspace onlock={lock} onsignedout={signedOut} locked={idle} />
   </div>
   {#if idle}
     <div class="cover"><Unlock status="locked" onunlocked={unlocked} /></div>
@@ -61,6 +69,7 @@
 {:else if status}
   <Unlock {status} onunlocked={unlocked} />
 {/if}
+{#if status === 'unlocked' && !idle}<ContextMenu />{/if}
 <Dialog />
 
 <style>

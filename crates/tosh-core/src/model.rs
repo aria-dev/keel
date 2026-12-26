@@ -1,10 +1,10 @@
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, crypto};
+use crate::{Error, Identity, Link, Result, crypto};
 
 /// Version of the vault contents written by this build.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
@@ -21,6 +21,10 @@ pub struct Data {
     pub keys: Vec<SshKey>,
     pub known_hosts: Vec<KnownHost>,
     pub snippets: Vec<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Link>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -155,15 +159,15 @@ impl Data {
 
     /// Before groups had defaults, port 22 and automatic sign-in meant "not set".
     pub(crate) fn migrate(&mut self) {
-        if self.schema < SCHEMA {
+        if self.schema < 1 {
             for host in &mut self.hosts {
                 host.port = host.port.filter(|port| *port != 22);
                 if matches!(host.auth, Auth::Auto) {
                     host.auth = Auth::Inherit;
                 }
             }
-            self.schema = SCHEMA;
         }
+        self.schema = self.schema.max(SCHEMA);
     }
 
     pub fn upsert_project(&mut self, project: Project) {

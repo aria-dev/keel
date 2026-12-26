@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "server", "apps/macos", "apps/windows"]
-default-members = ["crates/*", "server", "apps/macos", "apps/windows"]
+members = ["crates/*", "server", "web/server", "apps/macos", "apps/windows"]
+default-members = ["crates/*", "server", "web/server", "apps/macos", "apps/windows"]
 
 [workspace.package]
 version = "0.1.0"

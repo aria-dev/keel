@@ -6,6 +6,7 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { confirm } from './dialog.svelte.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { snippets, onchanged } = $props();
 
@@ -34,6 +35,12 @@
     if (editing?.id === snippet.id) editing = null;
     await onchanged();
   }
+
+  const snippetItems = (snippet) => [
+    { label: 'Edit', icon: Pencil, run: () => edit(snippet) },
+    SEPARATOR,
+    { label: 'Delete', icon: Trash, danger: true, run: () => remove(snippet) },
+  ];
 </script>
 
 <section>
@@ -54,7 +61,7 @@
   {/if}
   <div class="grid">
     {#each snippets as snippet (snippet.id)}
-      <article class="card">
+      <article class="card" {@attach contextMenu(() => snippetItems(snippet))}>
         <button class="main" onclick={() => edit(snippet)}>
           <span class="badge" style:background={colour(snippet.id)}><Braces size={20} /></span>
           <span class="text"><strong>{snippet.name}</strong><span class="muted mono">{snippet.command}</span></span>

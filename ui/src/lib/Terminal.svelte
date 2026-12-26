@@ -1,17 +1,43 @@
 <script>
   import { FitAddon } from '@xterm/addon-fit';
   import { Terminal } from '@xterm/xterm';
+  import ClipboardPaste from '@lucide/svelte/icons/clipboard-paste';
+  import Copy from '@lucide/svelte/icons/copy';
+  import Eraser from '@lucide/svelte/icons/eraser';
+  import TextSelect from '@lucide/svelte/icons/text-select';
+  import X from '@lucide/svelte/icons/x';
   import { untrack } from 'svelte';
   import { api } from './api.js';
   import { confirm } from './dialog.svelte.js';
+  import { contextMenu, SEPARATOR } from './menu.svelte.js';
   import { clipboardAction } from './terminal-keys.js';
 
-  let { host, active, onstate } = $props();
+  let { host, active, onstate, onclose } = $props();
 
   let element;
   let terminal;
   let fit;
   let retry = () => {};
+  let connected = () => false;
+
+  async function paste() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && connected()) terminal.paste(text);
+    } catch {
+      // The webview refused, or its paste prompt was dismissed. The keyboard shortcut still works.
+    }
+    terminal.focus();
+  }
+
+  const menuItems = () => [
+    { label: 'Copy', icon: Copy, disabled: !terminal.hasSelection(), run: () => navigator.clipboard.writeText(terminal.getSelection()) },
+    { label: 'Paste', icon: ClipboardPaste, disabled: !connected(), run: paste },
+    { label: 'Select all', icon: TextSelect, run: () => terminal.selectAll() },
+    { label: 'Clear', icon: Eraser, run: () => terminal.clear() },
+    SEPARATOR,
+    { label: 'Close tab', icon: X, run: onclose },
+  ];
 
   /** Connects again in the same terminal, keeping its scrollback. */
   export function reconnect() {
@@ -54,6 +80,7 @@
     fit.fit();
 
     let sessionId = null;
+    connected = () => !!sessionId;
     let disposed = false;
     // Keystrokes are sent one after another so they cannot arrive out of order.
     let queue = Promise.resolve();
@@ -146,7 +173,7 @@
   });
 </script>
 
-<div class={['terminal', { hidden: !active }]} bind:this={element}></div>
+<div class={['terminal', { hidden: !active }]} bind:this={element} {@attach contextMenu(menuItems)}></div>
 
 <style>
   .terminal { position: absolute; inset: 8px 4px 4px 12px; }

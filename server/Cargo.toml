@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 data-encoding = "2"
 getrandom = "0.3"
 # Verifying sign-in tokens. rust_crypto, not aws-lc, so it builds without CMake.
@@ -15,3 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+rand = "0.10"
+rsa = "0.10"

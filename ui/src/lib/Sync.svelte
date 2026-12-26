@@ -6,7 +6,7 @@
 
   let { onchanged } = $props();
 
-  let server = $state('');
+  let server = $state(import.meta.env.VITE_TOSH_SERVER ?? '');
   let token = $state('');
   let account = $state('');
   let password = $state('');

@@ -3,10 +3,12 @@
 mod crypto;
 mod merge;
 mod model;
+mod share;
 mod vault;
 
 pub use merge::{Merged, align_projects, merge};
 pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, SCHEMA, Snippet, SshKey, new_id};
+pub use share::{Identity, Link, Root, fingerprint};
 pub use vault::{Header, Remote, Vault, write_private};
 
 #[derive(Debug, thiserror::Error)]

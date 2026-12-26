@@ -2,6 +2,7 @@
 //! upload is based on the latest copy; devices do the merging.
 
 mod oidc;
+mod sharing;
 mod store;
 
 use std::sync::Arc;
@@ -36,31 +37,65 @@ impl FromRequestParts<Arc<App>> for User {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let token = bearer(parts)?;
         // Our own tokens are base32, so only a sign-in token has dots.
         match &app.oidc {
-            Some(oidc) if token.contains('.') => {
-                let account = oidc.verify(token).await.map_err(|refused| match refused {
-                    Refused::Token => StatusCode::UNAUTHORIZED,
-                    Refused::Group => StatusCode::FORBIDDEN,
-                    Refused::Provider => StatusCode::SERVICE_UNAVAILABLE,
-                })?;
-                app.store
-                    .account(oidc.issuer(), &account.subject, &account.name)
-                    .map(User)
-                    .map_err(internal)
-            }
+            Some(oidc) if token.contains('.') => signed_in(app, oidc, token).await.map(|s| User(s.id)),
             _ => {
                 let user = app.store.user_for(token).map_err(internal)?;
                 user.map(User).ok_or(StatusCode::UNAUTHORIZED)
             }
         }
     }
+}
+
+/// An account that signed in through OIDC. Sharing is only for these, as the
+/// provider is what says who someone is.
+struct SignedIn {
+    id: String,
+    name: String,
+    email: Option<String>,
+}
+
+impl FromRequestParts<Arc<App>> for SignedIn {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
+        let token = bearer(parts)?;
+        match &app.oidc {
+            Some(oidc) if token.contains('.') => signed_in(app, oidc, token).await,
+            _ => Err(match app.store.user_for(token).map_err(internal)? {
+                Some(_) => StatusCode::FORBIDDEN,
+                None => StatusCode::UNAUTHORIZED,
+            }),
+        }
+    }
+}
+
+fn bearer(parts: &Parts) -> Result<&str, StatusCode> {
+    parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+async fn signed_in(app: &App, oidc: &Oidc, token: &str) -> Result<SignedIn, StatusCode> {
+    let account = oidc.verify(token).await.map_err(|refused| match refused {
+        Refused::Token => StatusCode::UNAUTHORIZED,
+        Refused::Group => StatusCode::FORBIDDEN,
+        Refused::Provider => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    let id = app
+        .store
+        .account(oidc.issuer(), &account.subject, &account.name)
+        .map_err(internal)?;
+    Ok(SignedIn {
+        id,
+        name: account.display_name,
+        email: account.email,
+    })
 }
 
 #[derive(Deserialize)]
@@ -141,6 +176,7 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         .route("/v1/auth", get(methods))
         .route("/v1/vault", get(download).put(upload))
         .route("/v1/activity", post(record))
+        .merge(sharing::routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(app)
 }

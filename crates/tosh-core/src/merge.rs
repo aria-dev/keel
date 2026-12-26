@@ -30,6 +30,9 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
             n,
         ),
         snippets: list(&base.snippets, &ours.snippets, &theirs.snippets, |s| s.id.clone(), n),
+        // Theirs is the server's: keep the one already published.
+        identity: theirs.identity.clone().or_else(|| ours.identity.clone()),
+        shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
     };
     repair(&mut data, &[ours, theirs, base]);
     Merged { data, conflicts }

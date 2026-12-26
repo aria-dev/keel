@@ -102,6 +102,7 @@ impl Vault {
     pub fn update<T>(&mut self, change: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
         let mut next = self.data.clone();
         let out = change(&mut next)?;
+        self.data.check_read_only(&next)?;
         next.validate()?;
         self.write(&next)?;
         self.data = next;

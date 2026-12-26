@@ -35,6 +35,8 @@ export const api = {
     invoke('sync_connect', { server, token, password, recordActivity }),
   syncSignIn: (server) => invoke('sync_sign_in', { server }),
   syncSignInCancel: () => invoke('sync_sign_in_cancel'),
+  syncHasVault: (server, token) => invoke('sync_has_vault', { server, token }),
+  syncSignOut: (discard) => invoke('sync_sign_out', { discard }),
   syncNow: () => invoke('sync_now'),
   syncDisconnect: () => invoke('sync_disconnect'),
   syncRestore: (server, token, password) => invoke('sync_restore', { server, token, password }),

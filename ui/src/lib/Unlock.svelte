@@ -11,27 +11,79 @@
   let newRecoveryKey = $state('');
   let error = $state('');
   let busy = $state(false);
-  // A new device can take its vault from a sync server instead of creating one.
-  let restoring = $state(false);
-  let server = $state('');
+
+  // First launch: sign in first, or skip and keep everything on this device.
+  let step = $state('signin'); // 'signin' | 'download' | 'create'
+  let skipped = $state(false);
+  let server = $state(import.meta.env.VITE_TOSH_SERVER ?? '');
   let token = $state('');
   let account = $state('');
+  let syncProblem = $state('');
 
-  const creating = $derived(status === 'missing' && !restoring);
+  const firstRun = $derived(status === 'missing');
+  const signingIn = $derived(firstRun && step === 'signin');
+  const downloading = $derived(firstRun && step === 'download');
+  const creating = $derived(firstRun && step === 'create');
   const choosing = $derived(creating || recovering);
+
+  const title = $derived(
+    signingIn ? 'Welcome to Tosh'
+    : downloading ? 'Unlock your vault'
+    : creating ? 'Create a master password'
+    : recovering ? 'Reset your password'
+    : 'Tosh is locked',
+  );
+
+  /** Signed in: the server's copy decides whether to unlock it or start one. */
+  async function next() {
+    error = '';
+    busy = true;
+    try {
+      step = (await api.syncHasVault(server, token)) ? 'download' : 'create';
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function skip() {
+    skipped = true;
+    step = 'create';
+    error = '';
+  }
+
+  function back() {
+    skipped = false;
+    step = 'signin';
+    password = repeat = error = token = account = '';
+  }
+
+  async function createVault() {
+    const key = await api.create(password);
+    if (!skipped) {
+      // The vault exists by now, so the recovery key must be shown even if this fails.
+      try {
+        const result = await api.syncConnect(server, token, null, false);
+        if (result.status === 'needs_password') syncProblem = 'Another device created a vault just now.';
+      } catch (e) {
+        syncProblem = String(e);
+      }
+    }
+    newRecoveryKey = key;
+  }
 
   async function submit(event) {
     event.preventDefault();
     error = '';
+    if (signingIn) return token && next();
     if (choosing && password !== repeat) return (error = 'The passwords do not match.');
     busy = true;
     try {
-      if (creating) newRecoveryKey = await api.create(password);
-      else if (restoring) {
-        await api.syncRestore(server, token, password);
-        onunlocked();
-      } else {
-        await (recovering ? api.recover(recovery, password) : api.unlock(password));
+      if (creating) await createVault();
+      else {
+        if (downloading) await api.syncRestore(server, token, password);
+        else await (recovering ? api.recover(recovery, password) : api.unlock(password));
         onunlocked();
       }
       password = repeat = recovery = token = account = '';
@@ -50,33 +102,48 @@
       <h1>Save your recovery key</h1>
       <p class="muted">It is shown only once. Without it, a forgotten password means your data is gone.</p>
       <p class="key mono">{newRecoveryKey}</p>
+      {#if syncProblem}<p class="error">Not syncing yet: {syncProblem} Open Sync to connect.</p>{/if}
       <button class="primary" onclick={onunlocked}>I have saved it</button>
     {:else}
-      <h1>{creating ? 'Welcome to Tosh' : restoring ? 'Get your vault' : recovering ? 'Reset your password' : 'Tosh is locked'}</h1>
-      {#if creating}<p class="muted">Choose a master password. It encrypts everything Tosh stores.</p>{/if}
+      <h1>{title}</h1>
+      {#if signingIn}
+        <p class="muted">Sign in to get your hosts and keys on every device.</p>
+      {:else if creating}
+        <p class="muted">It encrypts everything Tosh stores{skipped ? '' : ' before it leaves this device'}. It is separate from your sign-in password, and nobody can reset it for you.</p>
+      {:else if downloading}
+        <p class="muted">Enter the master password you chose on your other device.</p>
+      {/if}
       <form onsubmit={submit}>
-        {#if restoring}
-          <SignIn bind:server bind:token bind:account bind:error />
-        {/if}
-        {#if recovering}
-          <label>Recovery key <input bind:value={recovery} required spellcheck="false" autocomplete="off" /></label>
-        {/if}
-        <label>{choosing ? 'New master password' : 'Master password'}
-          <input type="password" bind:value={password} required />
-        </label>
-        {#if choosing}
-          <label>Repeat password <input type="password" bind:value={repeat} required /></label>
+        {#if signingIn}
+          <SignIn bind:server bind:token bind:account bind:error onsignedin={next} />
+        {:else}
+          {#if recovering}
+            <label>Recovery key <input bind:value={recovery} required spellcheck="false" autocomplete="off" /></label>
+          {/if}
+          <label>{choosing ? 'New master password' : 'Master password'}
+            <input type="password" bind:value={password} required />
+          </label>
+          {#if choosing}
+            <label>Repeat password <input type="password" bind:value={repeat} required /></label>
+          {/if}
         {/if}
         {#if error}<p class="error">{error}</p>{/if}
-        <button class="primary" disabled={busy || (restoring && !token && !account)}>{busy ? 'Working…' : creating ? 'Create vault' : restoring ? 'Download and unlock' : 'Unlock'}</button>
-        {#if status === 'missing'}
-          <button type="button" class="ghost" onclick={() => { restoring = !restoring; error = ''; }}>
-            {restoring ? 'Create a new vault instead' : 'I already use Tosh on another device'}
-          </button>
+
+        {#if signingIn}
+          <!-- After a browser sign-in this only shows if checking the server failed. -->
+          {#if token || account}
+            <button type="button" class="primary" disabled={busy} onclick={next}>{busy ? 'Checking…' : 'Continue'}</button>
+          {/if}
+          <button type="button" class="ghost" onclick={skip}>Skip sign-in</button>
         {:else}
-          <button type="button" class="ghost" onclick={() => { recovering = !recovering; error = ''; }}>
-            {recovering ? 'Back to unlock' : 'Forgot password?'}
-          </button>
+          <button class="primary" disabled={busy}>{busy ? 'Working…' : creating ? 'Create vault' : 'Unlock'}</button>
+          {#if firstRun}
+            <button type="button" class="ghost" onclick={back}>Back</button>
+          {:else}
+            <button type="button" class="ghost" onclick={() => { recovering = !recovering; error = ''; }}>
+              {recovering ? 'Back to unlock' : 'Forgot password?'}
+            </button>
+          {/if}
         {/if}
       </form>
     {/if}

@@ -34,6 +34,8 @@ struct Keys {
 struct Claims {
     sub: String,
     preferred_username: Option<String>,
+    name: Option<String>,
+    email: Option<String>,
     #[serde(default)]
     groups: Vec<String>,
 }
@@ -41,6 +43,10 @@ struct Claims {
 pub(crate) struct Account {
     pub subject: String,
     pub name: String,
+    /// The person's full name if the token has one, else `name`.
+    pub display_name: String,
+    /// Taken as the provider states it; `email_verified` is not checked.
+    pub email: Option<String>,
 }
 
 pub(crate) enum Refused {
@@ -88,8 +94,11 @@ impl Oidc {
         if self.group.as_ref().is_some_and(|g| !claims.groups.contains(g)) {
             return Err(Refused::Group);
         }
+        let name = claims.preferred_username.unwrap_or_else(|| claims.sub.clone());
         Ok(Account {
-            name: claims.preferred_username.unwrap_or_else(|| claims.sub.clone()),
+            display_name: claims.name.filter(|n| !n.is_empty()).unwrap_or_else(|| name.clone()),
+            email: claims.email.filter(|e| !e.is_empty()),
+            name,
             subject: claims.sub,
         })
     }

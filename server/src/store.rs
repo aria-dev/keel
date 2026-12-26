@@ -1,5 +1,6 @@
 //! Accounts and their data as plain files: one encrypted vault per account,
-//! its earlier versions, and an activity log. Nothing here can decrypt a vault.
+//! its earlier versions, an activity log, and shared documents. Nothing here can
+//! decrypt a vault or a share.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -7,6 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,6 +22,37 @@ pub struct Store(PathBuf);
 pub struct Stored {
     pub revision: u64,
     pub vault: Option<String>,
+}
+
+/// What a signed-in account publishes so that others can share with it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Profile {
+    pub public_key: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// Who may see a share.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Share {
+    pub owner: String,
+    /// By account, the owner included.
+    pub members: BTreeMap<String, Member>,
+}
+
+/// Name and email are as they were when the key was sealed for this member.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Member {
+    pub name: String,
+    pub email: String,
+    pub editor: bool,
+    pub sealed_key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Document {
+    pub revision: u64,
+    pub doc: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,21 +152,92 @@ impl Store {
         if current.revision != base {
             return Ok(None);
         }
-        let dir = self.dir(user);
-        let history = dir.join("history");
-        private_dir(&history)?;
         let next = Stored {
             revision: base + 1,
             vault: Some(vault),
         };
         let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
-        replace(&history.join(format!("{}.json", next.revision)), &bytes)?;
-        replace(&dir.join("vault.json"), &bytes)?;
-        if let Some(old) = next.revision.checked_sub(HISTORY) {
-            // Already gone is fine.
-            let _ = fs::remove_file(history.join(format!("{old}.json")));
-        }
+        save_version(&self.dir(user), "vault.json", next.revision, &bytes)?;
         Ok(Some(next.revision))
+    }
+
+    pub(crate) fn profile(&self, account: &str) -> io::Result<Option<Profile>> {
+        read_json(&self.dir(account).join("profile.json"))
+    }
+
+    pub(crate) fn save_profile(&self, account: &str, profile: &Profile) -> io::Result<()> {
+        let bytes = serde_json::to_vec(profile).map_err(io::Error::other)?;
+        replace(&self.dir(account).join("profile.json"), &bytes)
+    }
+
+    /// Every published profile as (account, profile).
+    pub(crate) fn profiles(&self) -> io::Result<Vec<(String, Profile)>> {
+        let mut found = Vec::new();
+        for (id, _) in self.accounts()? {
+            if let Some(profile) = self.profile(&id)? {
+                found.push((id, profile));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Share `id`, which callers must have checked is safe as a file name.
+    pub(crate) fn share(&self, id: &str) -> io::Result<Option<Share>> {
+        read_json(&self.share_dir(id).join("share.json"))
+    }
+
+    pub(crate) fn shares(&self) -> io::Result<Vec<(String, Share)>> {
+        let entries = match fs::read_dir(self.0.join("shares")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let id = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(share) = self.share(&id)? {
+                found.push((id, share));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found)
+    }
+
+    /// Whether `id` was ever used: a deleted share keeps its id.
+    pub(crate) fn share_taken(&self, id: &str) -> io::Result<bool> {
+        Ok(self.share(id)?.is_some() || self.0.join("deleted-shares").join(id).try_exists()?)
+    }
+
+    pub(crate) fn create_share(&self, id: &str, share: &Share, doc: &Document) -> io::Result<()> {
+        private_dir(&self.share_dir(id))?;
+        self.save_document(id, doc)?;
+        // Last: a share exists once this file does.
+        self.save_share(id, share)
+    }
+
+    pub(crate) fn save_share(&self, id: &str, share: &Share) -> io::Result<()> {
+        let bytes = serde_json::to_vec(share).map_err(io::Error::other)?;
+        replace(&self.share_dir(id).join("share.json"), &bytes)
+    }
+
+    pub(crate) fn document(&self, id: &str) -> io::Result<Option<Document>> {
+        read_json(&self.share_dir(id).join("doc.json"))
+    }
+
+    pub(crate) fn save_document(&self, id: &str, doc: &Document) -> io::Result<()> {
+        let bytes = serde_json::to_vec(doc).map_err(io::Error::other)?;
+        save_version(&self.share_dir(id), "doc.json", doc.revision, &bytes)
+    }
+
+    /// Moves the share aside rather than deleting it.
+    pub(crate) fn delete_share(&self, id: &str) -> io::Result<()> {
+        let deleted = self.0.join("deleted-shares");
+        private_dir(&deleted)?;
+        fs::rename(self.share_dir(id), deleted.join(id))
+    }
+
+    fn share_dir(&self, id: &str) -> PathBuf {
+        self.0.join("shares").join(id)
     }
 
     pub fn record(&self, user: &str, activity: &Activity) -> io::Result<()> {
@@ -179,6 +283,27 @@ fn invalid(message: &str) -> io::Error {
 
 fn hash(token: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(token.as_bytes()))
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes `file` in `dir` and keeps a copy among the last versions in `history/`.
+fn save_version(dir: &Path, file: &str, revision: u64, bytes: &[u8]) -> io::Result<()> {
+    let history = dir.join("history");
+    private_dir(&history)?;
+    replace(&history.join(format!("{revision}.json")), bytes)?;
+    replace(&dir.join(file), bytes)?;
+    if let Some(old) = revision.checked_sub(HISTORY) {
+        // Already gone is fine.
+        let _ = fs::remove_file(history.join(format!("{old}.json")));
+    }
+    Ok(())
 }
 
 fn private() -> OpenOptions {
