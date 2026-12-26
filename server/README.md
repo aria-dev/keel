@@ -46,27 +46,47 @@ Accounts signed in through OIDC can share encrypted documents (`/v1/me`, `/v1/pe
 `/v1/shares`); token accounts get 403. Devices encrypt each document and seal its key for
 every member, so the server only holds ciphertext.
 
-- **The identity provider must control emails.** People are found by the `email` claim, and
-  `email_verified` is not checked. Do not let users set or change their own email, or they
-  can receive shares meant for someone else.
+- **The identity provider must control emails.** People are found by the `email` claim. Unless
+  you require verification (below), `email_verified` is not checked: do not let users set or
+  change their own email, or they can receive shares meant for someone else.
 - Public keys are handed out by this server, so sharing trusts it not to swap them.
 - Removing a member stops their access here, but not their copy of the key or of what they
   already downloaded.
 - Shares live in `shares/<id>/` with their last 20 versions. Deleted ones are moved to
   `deleted-shares/`, keeping only the latest version.
 - Each owner may use 256 MB for documents, old versions and deleted copies, and own 200 shares.
-  When the space runs out, deleted copies and then the oldest versions are removed. An upload is
-  refused (507) only if current documents alone do not fit and it would add to them, so an owner
-  over the limit can still shrink a share.
+  When the space runs out, these are removed in turn, oldest first: old versions of the share
+  being saved, deleted copies, then old versions of other shares. The previous version of each
+  share is kept even over the limit, up to another 256 MB of such versions. An upload is refused
+  (507) only if current documents alone do not fit and it would add to them, so an owner over the
+  limit can still shrink a share.
+
+### Requiring a verified email
+
+`TOSH_OIDC_REQUIRE_VERIFIED_EMAIL=true` (default `false`) allows sharing only when the sign-in
+token has `email_verified` true. Set it in `/etc/tosh-server.env` or `docker/.env` and restart.
+Vault sync is not affected. Some providers send `false` or nothing unless configured, so check
+yours first.
+
+With it on:
+
+- Other accounts get 422 from every sharing route, including shares they already belong to.
+  The app skips sharing when syncing, and keeps its local copies.
+- Accounts published before this setting existed are not found, and cannot be added, until their
+  app has synced once.
+- Turning it on does not remove anyone from a share. If users could set unverified emails before,
+  review each share's members.
 
 ## Limits
 
 A vault or document request may be 8 MB and any other 16 KB. Four vault or document requests run at
 once, at most two of them for one account; others wait. An upload takes one of the four only once
 it has arrived, and is dropped (408) after 10 seconds of silence. Uploads still arriving may hold
-16 MB between them, not counting the first 128 KB of each; beyond that they are refused (429).
-Once its headers have arrived, a request has 60 seconds to be answered. Slow headers are not timed
-out, so put a reverse proxy in front if that matters.
+16 MB between them and 8 MB for one account, not counting the first 128 KB of each; beyond that
+they are refused (429). Once its headers have arrived, a request has 60 seconds to be answered,
+and a large answer another 60 seconds to be received before the connection is dropped. A
+connection which takes 100 seconds to send headers, or is idle that long, is closed. The number
+of connections is not limited.
 
 ## What is stored
 

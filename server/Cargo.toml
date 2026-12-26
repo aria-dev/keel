@@ -7,6 +7,9 @@ edition.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 data-encoding = "2"
 getrandom = "0.3"
+# The accept loop: see src/serve.rs. Already part of axum.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 # Verifying sign-in tokens. rust_crypto, not aws-lc, so it builds without CMake.
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

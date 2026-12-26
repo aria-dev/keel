@@ -3,6 +3,7 @@
 
 mod limits;
 mod oidc;
+mod serve;
 mod sharing;
 mod store;
 
@@ -21,6 +22,7 @@ use tokio::sync::Mutex;
 use oidc::Refused;
 
 pub use oidc::Oidc;
+pub use serve::serve;
 pub use store::{Activity, Store, Stored};
 
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -103,6 +105,13 @@ struct SignedIn {
     id: String,
     name: String,
     email: Option<String>,
+    email_verified: bool,
+}
+
+impl App {
+    fn requires_verified_email(&self) -> bool {
+        self.oidc.as_ref().is_some_and(Oidc::requires_verified_email)
+    }
 }
 
 impl FromRequestParts<Arc<App>> for SignedIn {
@@ -110,6 +119,11 @@ impl FromRequestParts<Arc<App>> for SignedIn {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
         match caller(parts, app).await? {
+            // The answer for a missing email, which devices leave unreported
+            // when syncing.
+            Caller::SignedIn(account) if app.requires_verified_email() && !account.email_verified => {
+                Err(StatusCode::UNPROCESSABLE_ENTITY)
+            }
             Caller::SignedIn(account) => Ok(account),
             Caller::Token(_) => Err(StatusCode::FORBIDDEN),
         }
@@ -139,6 +153,7 @@ async fn signed_in(app: &App, oidc: &Oidc, token: &str) -> Result<SignedIn, Stat
         id,
         name: account.display_name,
         email: account.email,
+        email_verified: account.email_verified,
     })
 }
 

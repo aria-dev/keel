@@ -61,6 +61,7 @@ async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<Pub
         public_key: body.public_key,
         email: email.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         name: me.name,
+        email_verified: me.email_verified,
     };
     let _writing = app.writes.lock().await;
     app.store.save_profile(&me.id, &profile).map_err(internal)?;
@@ -82,12 +83,13 @@ struct Person {
 
 async fn find(State(app): State<Arc<App>>, _: SignedIn, Json(wanted): Json<Wanted>) -> Reply<Json<Person>> {
     let wanted = wanted.email.to_lowercase();
+    let required = app.requires_verified_email();
     let mut matches = app
         .store
         .profiles()
         .map_err(internal)?
         .into_iter()
-        .filter(|(_, p)| p.email.to_lowercase() == wanted);
+        .filter(|(_, p)| p.email.to_lowercase() == wanted && (p.email_verified || !required));
     let (account, profile) = matches.next().ok_or(StatusCode::NOT_FOUND)?;
     // Guessing which of two people was meant could share with the wrong one.
     if matches.next().is_some() {
@@ -270,6 +272,7 @@ async fn set_member(
         .store
         .profile(&account)
         .map_err(internal)?
+        .filter(|p| p.email_verified || !app.requires_verified_email())
         .ok_or(StatusCode::NOT_FOUND)?;
     if !share.members.contains_key(&account) && share.members.len() >= MEMBERS_PER_SHARE {
         return Err(StatusCode::INSUFFICIENT_STORAGE);
