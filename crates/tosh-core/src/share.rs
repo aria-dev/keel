@@ -187,6 +187,14 @@ impl Data {
         }
     }
 
+    /// Whether leaving the shared item without a credential would make `extract`
+    /// add one of the owner's groups' that the share did not already carry.
+    fn would_add_secret(&self, above: Option<&str>, shared: Option<&Auth>) -> bool {
+        let mut taken = Folder::default();
+        self.settle(above, &mut taken);
+        matches!(taken.auth, Some(Auth::Password { .. } | Auth::Key { .. })) && taken.auth.as_ref() != shared
+    }
+
     /// The part of the vault a share covers, independent of where this member
     /// keeps it. Empty once the shared group or host is gone. Only the owner's
     /// groups add to it: a member's own defaults and secrets stay theirs.
@@ -340,7 +348,9 @@ impl Data {
 
     /// Brings this vault's copy of a share from `before` (as extracted) to
     /// `after`. Only what differs is written, so settings the owner inherits
-    /// stay inherited. New arrivals go to `project`. Returns what of `after`
+    /// stay inherited. New arrivals go to `project`. A member who unsets the
+    /// shared item's credential does not get the owner's group's instead: it
+    /// becomes `Auto`. Returns what of `after`
     /// was accepted: only that may be remembered as agreed.
     pub fn apply_share(&mut self, link: &Link, before: &Data, after: &Data, project: &str) -> Data {
         let place = match link.kind {
@@ -367,6 +377,13 @@ impl Data {
             folder.project_id.clone_from(&project);
             if folder.id == link.root {
                 folder.parent_id.clone_from(&above);
+                let shared = before.folders.iter().find(|f| f.id == folder.id).and_then(|f| f.auth.as_ref());
+                if link.mine
+                    && matches!(folder.auth, None | Some(Auth::Inherit))
+                    && self.would_add_secret(above.as_deref(), shared)
+                {
+                    folder.auth = Some(Auth::Auto);
+                }
             }
             self.upsert_folder(folder);
         }
@@ -378,6 +395,10 @@ impl Data {
             host.project_id.clone_from(&project);
             if host.id == link.root {
                 host.folder_id.clone_from(&above);
+                let shared = before.hosts.iter().find(|h| h.id == host.id).map(|h| &h.auth);
+                if link.mine && matches!(host.auth, Auth::Inherit) && self.would_add_secret(above.as_deref(), shared) {
+                    host.auth = Auth::Auto;
+                }
             }
             self.upsert_host(host);
         }
@@ -399,10 +420,13 @@ impl Data {
                 self.delete_folder(&folder.id);
             }
         }
-        for key in &before.keys {
-            if !after.keys.iter().any(|k| k.id == key.id) {
-                // Fails, rightly, if something else still uses the key.
-                let _ = self.delete_key(&key.id);
+        // The owner's keys are their own: a member cannot get one deleted.
+        if !link.mine {
+            for key in &before.keys {
+                if !after.keys.iter().any(|k| k.id == key.id) {
+                    // Fails, rightly, if something else still uses the key.
+                    let _ = self.delete_key(&key.id);
+                }
             }
         }
         // Members see one order, so their copies compare equal.

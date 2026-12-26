@@ -106,6 +106,7 @@ fn applying_changes_keeps_the_owners_layout_and_removal_cleans_up() {
 
     // Another person receives it, then loses access.
     let mut friend = Data::default();
+    let link = received(Root::Folder, "shared");
     friend.apply_share(&link, &Data::default(), &view, "mine");
     assert!(friend.folders.iter().all(|f| f.project_id == "mine"));
     assert_eq!((friend.hosts.len(), friend.keys.len()), (2, 1));
@@ -186,6 +187,8 @@ fn an_update_cannot_borrow_one_of_our_keys() {
     hostile.hosts[0].auth = Auth::Key { key_id: "unused".into() };
     data.apply_share(&link, &view, &hostile, "p");
     assert!(data.extract(&link).keys.iter().all(|k| k.id != "unused"));
+    // Nor is anything left naming it.
+    assert!(data.hosts.iter().all(|h| h.auth != Auth::Key { key_id: "unused".into() }));
 }
 
 #[test]
@@ -225,6 +228,50 @@ fn what_is_left_of_an_ended_share_becomes_our_own() {
     assert!(!member.claims_ours(&agreed));
     let nested = &member.folders[0];
     assert!(member.hosts.iter().any(|h| h.folder_id.as_ref() == Some(&nested.id)));
+}
+
+#[test]
+fn unsetting_a_credential_does_not_pull_in_the_owners_group_secret() {
+    let password = |p: &str| Auth::Password { password: p.into() };
+    for (kind, root) in [(Root::Host, "a"), (Root::Folder, "shared")] {
+        let link = link(kind, root);
+        let mut data = owner();
+        data.folders[0].auth = Some(password("group-secret"));
+        data.folders[1].auth = Some(password("shared-only"));
+        data.hosts[0].auth = password("shared-only");
+        let view = data.extract(&link);
+        let mut unset = view.clone();
+        match kind {
+            Root::Folder => unset.folders[0].auth = None,
+            Root::Host => unset.hosts[0].auth = Auth::Inherit,
+        }
+        data.apply_share(&link, &view, &unset, "p");
+        let next = serde_json::to_string(&data.extract(&link)).unwrap();
+        assert!(!next.contains("group-secret"), "{root}");
+    }
+
+    // A group's credential the share already carried stays inherited.
+    let link = link(Root::Host, "a");
+    let mut data = owner();
+    let view = data.extract(&link);
+    let mut unset = view.clone();
+    unset.hosts[0].auth = Auth::Inherit;
+    unset.keys.clear();
+    data.apply_share(&link, &view, &unset, "p");
+    assert!(data.hosts[0].auth == Auth::Inherit);
+}
+
+#[test]
+fn a_member_cannot_get_the_owners_key_deleted() {
+    let link = link(Root::Host, "a");
+    let mut data = owner();
+    data.hosts[0].auth = Auth::Key { key_id: "unused".into() };
+    let view = data.extract(&link);
+    let mut changed = view.clone();
+    changed.hosts[0].auth = Auth::Auto;
+    changed.keys.clear();
+    data.apply_share(&link, &view, &changed, "p");
+    assert!(data.keys.iter().any(|k| k.id == "unused"));
 }
 
 #[test]
