@@ -39,24 +39,31 @@
   const submit = () =>
     run(async () => {
       if (!person) {
-        person = await api.shareFind(email);
+        const asked = email;
+        const found = await api.shareFind(asked);
+        // The field may have changed meanwhile, and must match who is shared with.
+        if (email === asked) person = found;
         return;
       }
-      await api.shareAdd(item.kind, item.id, person, editor);
+      await changing(() => api.shareAdd(item.kind, item.id, person, editor));
       person = null;
       email = '';
+    });
+
+  /** Refreshes even after a failure, which can leave a change half made. */
+  async function changing(change) {
+    try {
+      await change();
+    } finally {
       await onchanged();
       await load();
-    });
+    }
+  }
 
   async function remove(member) {
     const detail = 'Their copy is removed at their next sync. Change any password or key they have already seen.';
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
-    await run(async () => {
-      await api.shareRemove(share.id, member.account);
-      await onchanged();
-      await load();
-    });
+    await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
 
   async function leave() {
@@ -65,8 +72,11 @@
       : [`Leave "${item.name}"?`, 'It is removed from your vault.', 'Leave'];
     if (!(await confirm(title, detail, label))) return;
     await run(async () => {
-      await api.shareLeave(share.id);
-      await onchanged();
+      try {
+        await api.shareLeave(share.id);
+      } finally {
+        await onchanged();
+      }
       onclose();
     });
   }

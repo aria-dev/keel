@@ -8,6 +8,7 @@
   import X from '@lucide/svelte/icons/x';
   import { untrack } from 'svelte';
   import { api } from './api.js';
+  import { decodeBase64 } from './base64.js';
   import { confirm } from './dialog.svelte.js';
   import { contextMenu, SEPARATOR } from './menu.svelte.js';
   import { clipboardAction } from './terminal-keys.js';
@@ -19,6 +20,7 @@
   let fit;
   let retry = () => {};
   let connected = () => false;
+  let note = () => {};
 
   async function paste() {
     try {
@@ -46,13 +48,15 @@
 
   /** Types a command into the shell, and presses Enter if `run` is set. */
   export function insert(command, run) {
-    // paste() keeps a multi-line command together in shells that support it.
-    terminal.paste(command);
-    if (run) terminal.input('\r');
+    // Not queued: it must not run later, or turn into the Enter that reconnects.
+    if (!connected()) note('Not connected.');
+    else {
+      // paste() keeps a multi-line command together in shells that support it.
+      terminal.paste(command);
+      if (run) terminal.input('\r');
+    }
     terminal.focus();
   }
-
-  const bytes = (base64) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
 
   function start() {
     terminal = new Terminal({
@@ -93,7 +97,7 @@
     });
     terminal.onResize(({ cols, rows }) => sessionId && api.resize(sessionId, cols, rows));
 
-    const note = (text) => terminal.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
+    note = (text) => terminal.write(`\r\n\x1b[90m${text}\x1b[0m\r\n`);
     const fail = (text) => {
       note(`${text} Press Enter to reconnect.`);
       closed = true;
@@ -102,7 +106,7 @@
 
     function onMessage(event) {
       if (disposed) return;
-      if (event.kind === 'output') terminal.write(bytes(event.data));
+      if (event.kind === 'output') terminal.write(decodeBase64(event.data));
       else {
         sessionId = null;
         fail(event.exit_code == null ? 'Connection closed.' : `Session ended with code ${event.exit_code}.`);
@@ -111,12 +115,18 @@
 
     async function connect(trust = null) {
       const { cols, rows } = terminal;
-      const result = await api.connect(host.id, cols, rows, trust, onMessage);
+      // The session can end before the call that reports it open has returned.
+      let ended = false;
+      const result = await api.connect(host.id, cols, rows, trust, (event) => {
+        ended ||= event.kind === 'closed';
+        onMessage(event);
+      });
       if (disposed) {
         if (result.status === 'ok') api.close(result.session_id);
         return;
       }
       if (result.status === 'ok') {
+        if (ended) return;
         sessionId = result.session_id;
         onstate('open');
         api.resize(sessionId, terminal.cols, terminal.rows);
@@ -155,7 +165,8 @@
     };
     start();
 
-    const observer = new ResizeObserver(() => element.clientWidth && fit.fit());
+    // Hidden tabs are left alone: each one fits when it is activated.
+    const observer = new ResizeObserver(() => active && element.clientWidth && fit.fit());
     observer.observe(element);
 
     return () => {

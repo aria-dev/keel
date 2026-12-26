@@ -31,9 +31,14 @@
 
   async function remove(snippet) {
     if (!(await confirm(`Delete snippet "${snippet.name}"?`, snippet.command))) return;
-    await api.deleteSnippet(snippet.id);
-    if (editing?.id === snippet.id) editing = null;
-    await onchanged();
+    error = '';
+    try {
+      await api.deleteSnippet(snippet.id);
+      if (editing?.id === snippet.id) editing = null;
+      await onchanged();
+    } catch (e) {
+      error = String(e);
+    }
   }
 
   const snippetItems = (snippet) => [
@@ -48,6 +53,7 @@
     <h2>Snippets</h2>
     <button class="primary" onclick={() => edit()}><Plus size={15} />New snippet</button>
   </header>
+  {#if error && !editing}<p class="error">{error}</p>{/if}
   {#if editing}
     <form class="editor" onsubmit={submit}>
       <label>Name <input bind:value={editing.name} required /></label>

@@ -22,24 +22,39 @@
 
   const project = $derived(tree.projects.find((p) => p.id === projectId));
 
+  let error = $state('');
+
+  async function attempt(action) {
+    error = '';
+    try {
+      await action();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   export async function newProject() {
     const name = await ask('New project');
     if (!name) return;
-    projectId = await api.saveProject(null, name);
-    onproject();
-    await onchanged();
+    await attempt(async () => {
+      projectId = await api.saveProject(null, name);
+      onproject();
+      await onchanged();
+    });
   }
 
   async function renameProject() {
     const name = await ask('Rename project', project.name);
-    if (name) await api.saveProject(projectId, name).then(onchanged);
+    if (name) await attempt(() => api.saveProject(projectId, name).then(onchanged));
   }
 
   async function removeProject() {
     if (!(await confirm(`Delete project "${project.name}"?`, 'All its groups and hosts will be deleted.'))) return;
-    await api.deleteProject(projectId);
-    onproject();
-    await onchanged();
+    await attempt(async () => {
+      await api.deleteProject(projectId);
+      onproject();
+      await onchanged();
+    });
   }
 
   const projectItems = () => [
@@ -71,6 +86,8 @@
       {/if}
     </div>
   {/if}
+
+  {#if error}<p class="error">{error}</p>{/if}
 
   <nav>
     <button class={['item', { on: view === 'hosts' }]} title="Hosts" onclick={() => onview('hosts')}>

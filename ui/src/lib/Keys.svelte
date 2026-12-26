@@ -8,6 +8,7 @@
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
+  import { needsPassphrase } from './key-text.js';
   import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
   let { keys, onchanged } = $props();
@@ -46,7 +47,8 @@
         try {
           await api.importKey(file.name, text, null);
         } catch (e) {
-          if (!importing) {
+          // Only a locked key is worth showing: any other file's text stays off screen.
+          if (!importing && needsPassphrase(text)) {
             [name, privateKey, passphrase, importing] = [file.name, text, '', true];
           }
           throw e;

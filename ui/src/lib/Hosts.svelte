@@ -92,21 +92,33 @@
   export async function newGroup(parent = folderId) {
     const name = await ask('New group');
     if (!name) return;
-    await api.saveFolder({ id: null, project_id: projectId, parent_id: parent, name });
-    folderId = parent; // Shows the new group.
-    await onchanged();
+    try {
+      await api.saveFolder({ id: null, project_id: projectId, parent_id: parent, name });
+      folderId = parent; // Shows the new group.
+      await onchanged();
+    } catch (e) {
+      say(String(e));
+    }
   }
 
   async function removeGroup(group) {
     if (!(await confirm(`Delete group "${group.name}"?`, "Its hosts and subgroups move up one level and lose this group's settings."))) return;
-    await api.deleteFolder(group.id);
-    await onchanged();
+    try {
+      await api.deleteFolder(group.id);
+      await onchanged();
+    } catch (e) {
+      say(String(e));
+    }
   }
 
   async function removeHost(host) {
     if (!(await confirm(`Delete host "${host.label}"?`, target(host)))) return;
-    await api.deleteHost(host.id);
-    await onchanged();
+    try {
+      await api.deleteHost(host.id);
+      await onchanged();
+    } catch (e) {
+      say(String(e));
+    }
   }
 
   export async function importConfig() {
