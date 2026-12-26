@@ -77,6 +77,8 @@
     event.preventDefault();
     error = '';
     if (signingIn) return token && next();
+    // Counted by character, as the vault does.
+    if (choosing && [...password].length < 12) return (error = 'Use at least 12 characters.');
     if (choosing && password !== repeat) return (error = 'The passwords do not match.');
     busy = true;
     try {
@@ -120,7 +122,7 @@
           {#if recovering}
             <label>Recovery key <input bind:value={recovery} required spellcheck="false" autocomplete="off" /></label>
           {/if}
-          <label>{choosing ? 'New master password' : 'Master password'}
+          <label>{choosing ? 'New master password (at least 12 characters)' : 'Master password'}
             <input type="password" bind:value={password} required />
           </label>
           {#if choosing}

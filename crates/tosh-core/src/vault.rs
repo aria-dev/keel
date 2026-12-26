@@ -13,7 +13,32 @@ use crate::crypto::{self, Key, Sealed};
 use crate::{Data, Error, Result, SCHEMA};
 
 const VERSION: u32 = 1;
-const MIN_PASSWORD: usize = 10;
+/// For new or changed passwords. Existing vaults open with whatever they have.
+const MIN_PASSWORD: usize = 12;
+/// The best known passwords that are long enough, compared ignoring case.
+const COMMON_PASSWORDS: &[&str] = &[
+    "123456123456",
+    "123456789012",
+    "1234567890123",
+    "123456789abc",
+    "1q2w3e4r5t6y",
+    "abcdefghijkl",
+    "abc123abc123",
+    "administrator",
+    "changeme1234",
+    "iloveyou1234",
+    "letmeinletmein",
+    "password1234",
+    "password12345",
+    "password123456",
+    "password123!",
+    "passwordpassword",
+    "qwerty123456",
+    "qwertyqwerty",
+    "qwertyuiop12",
+    "qwertyuiop123",
+    "welcome12345",
+];
 
 /// The unencrypted part of a vault: the data key, locked two ways.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +262,12 @@ fn check_password(password: &str) -> Result<()> {
     if password.chars().count() < MIN_PASSWORD {
         return Err(Error::Invalid(format!("use at least {MIN_PASSWORD} characters")));
     }
+    let lower = Zeroizing::new(password.to_lowercase());
+    let first = lower.chars().next();
+    let repeated = lower.chars().all(|c| first == Some(c));
+    if repeated || COMMON_PASSWORDS.contains(&lower.as_str()) {
+        return Err(Error::Invalid("that password is too easy to guess".into()));
+    }
     Ok(())
 }
 
@@ -338,6 +369,33 @@ mod tests {
         Vault::recover(&path, &typed, "battery staple").unwrap();
         assert!(Vault::open(&path, "correct horse").is_err());
         assert_eq!(Vault::open(&path, "battery staple").unwrap().data().hosts.len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_passwords_must_be_long_and_not_common() {
+        let path = temp();
+        for bad in ["elevenchars", "Password1234", "aaaaaaaaaaaa"] {
+            assert!(matches!(Vault::create(&path, bad), Err(Error::Invalid(_))), "{bad}");
+        }
+        let (_, recovery) = Vault::create(&path, "twelve chars").unwrap();
+        for bad in ["elevenchars", "passwordpassword"] {
+            assert!(matches!(Vault::recover(&path, &recovery, bad), Err(Error::Invalid(_))), "{bad}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_vault_with_a_shorter_password_still_opens() {
+        let path = temp();
+        let (mut vault, _) = Vault::create(&path, "correct horse").unwrap();
+        // As an earlier build allowed.
+        let salt = crypto::decode(&vault.header.salt).unwrap();
+        vault.header.password_slot =
+            crypto::seal(&crypto::derive("ten chars!", &salt).unwrap(), vault.key.as_ref()).unwrap();
+        vault.write(&vault.data).unwrap();
+        assert!(Vault::open(&path, "ten chars!").is_ok());
+        assert!(Vault::read_copy_with_password(&vault.export().unwrap(), "ten chars!").is_ok());
         fs::remove_file(path).unwrap();
     }
 

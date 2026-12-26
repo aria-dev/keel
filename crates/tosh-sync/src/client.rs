@@ -1,6 +1,6 @@
 //! The HTTP side of syncing.
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,13 +34,49 @@ pub(crate) struct Client {
     agent: Agent,
 }
 
+/// Where Tailscale answers DNS. Only its own interface leads there.
+const MAGIC_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100));
+const MAGIC_DNS_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53));
+/// Stands for "the rest of the internet" when asking which way traffic goes.
+const PUBLIC: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+
+/// 100.64.0.0/10: Tailscale's addresses, and also carrier-grade NAT's.
+fn shared_range(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+}
+
+fn tailscale_v6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0])
+}
+
+/// The address this machine would send from to reach `ip`. Nothing is sent:
+/// connecting a UDP socket only picks the route.
+fn source(ip: IpAddr) -> Option<IpAddr> {
+    let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((ip, 53)).ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
+}
+
 /// Plain HTTP is only safe where something else encrypts the traffic: this
-/// machine, or a Tailscale address.
-fn private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+/// machine, or Tailscale. `route` is [`source`], replaced in tests.
+fn private(ip: IpAddr, route: impl Fn(IpAddr) -> Option<IpAddr>) -> bool {
+    if ip.is_loopback() {
+        return true;
     }
+    if tailscale_v6(ip) {
+        // No route at all is fine too: then nothing can be sent.
+        return route(ip).is_none_or(tailscale_v6);
+    }
+    // An address in the shared range proves nothing by itself, so it must be
+    // reached from one as well, over an interface that is Tailscale's.
+    let Some(from) = route(ip).filter(|from| shared_range(ip) && shared_range(*from)) else {
+        return false;
+    };
+    let through_tailscale =
+        route(MAGIC_DNS_V6).is_some_and(tailscale_v6) && route(MAGIC_DNS) == Some(from);
+    // Without IPv6: a second interface, apart from the way to the internet.
+    through_tailscale || route(PUBLIC).is_some_and(|other| other != from)
 }
 
 /// Checks a server address and returns it without a trailing slash.
@@ -57,10 +93,12 @@ pub fn check_url(url: &str) -> Result<String, Error> {
                 .to_socket_addrs()
                 .map_err(|_| Error::Server(format!("cannot find {host}; is Tailscale running?")))?
                 .collect();
-            if !addresses.is_empty() && addresses.iter().all(|a| private(a.ip())) {
+            if !addresses.is_empty() && addresses.iter().all(|a| private(a.ip(), source)) {
                 Ok(url.into())
             } else {
-                Err(Error::Server("use https unless the server is on Tailscale".into()))
+                Err(Error::Server(
+                    "use https unless the server is on Tailscale; is Tailscale connected?".into(),
+                ))
             }
         }
         _ => Err(invalid()),
@@ -189,11 +227,7 @@ mod tests {
 
     #[test]
     fn plain_http_is_limited_to_private_addresses() {
-        for ok in [
-            "http://127.0.0.1:8787/",
-            "http://100.120.196.51:8787",
-            "https://tosh.example.com",
-        ] {
+        for ok in ["http://127.0.0.1:8787/", "http://[::1]:8787", "https://tosh.example.com"] {
             assert!(check_url(ok).is_ok(), "{ok}");
         }
         for bad in [
@@ -204,5 +238,52 @@ mod tests {
         ] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// A machine that sends from `server` to the server, from `dns` to
+    /// Tailscale's DNS, from `dns6` to its IPv6 one and from `public` elsewhere.
+    fn allows(target: &str, server: &str, dns: &str, dns6: Option<&str>, public: &str) -> bool {
+        private(ip(target), |to| {
+            if to == MAGIC_DNS {
+                Some(ip(dns))
+            } else if to == MAGIC_DNS_V6 {
+                dns6.map(ip)
+            } else if to == PUBLIC {
+                Some(ip(public))
+            } else {
+                Some(ip(server))
+            }
+        })
+    }
+
+    #[test]
+    fn the_shared_range_needs_a_tailscale_interface() {
+        let (server, own, own6) = ("100.120.196.51", "100.78.0.1", "fd7a:115c:a1e0::1");
+        // Tailscale on, also as an exit node, and on a device without IPv6.
+        assert!(allows(server, own, own, Some(own6), "192.168.1.4"));
+        assert!(allows(server, own, own, Some(own6), own));
+        assert!(allows(server, own, own, None, "192.168.1.4"));
+        // Tailscale off, on a carrier or a network that uses the same range.
+        let carrier = "100.70.1.2";
+        assert!(!allows(server, carrier, carrier, None, carrier));
+        assert!(!allows(server, carrier, carrier, Some("2001:db8::1"), carrier));
+        // Tailscale off elsewhere: the request would leave by the ordinary route.
+        assert!(!allows(server, "192.168.1.4", "192.168.1.4", None, "192.168.1.4"));
+        // Tailscale on, but this address is reached through the carrier.
+        assert!(!allows(server, carrier, own, Some(own6), carrier));
+        // Outside the range, nothing about the routes helps.
+        assert!(!allows("8.8.8.8", own, own, Some(own6), "192.168.1.4"));
+    }
+
+    #[test]
+    fn tailscale_ipv6_must_not_leave_by_another_route() {
+        let server = ip("fd7a:115c:a1e0::2");
+        assert!(private(server, |_| Some(ip("fd7a:115c:a1e0::1"))));
+        assert!(private(server, |_| None));
+        assert!(!private(server, |_| Some(ip("2001:db8::1"))));
     }
 }
