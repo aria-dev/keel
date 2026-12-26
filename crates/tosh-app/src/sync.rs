@@ -243,6 +243,22 @@ pub(crate) async fn share_remove(state: State<'_, AppState>, share: String, memb
         .map_err(text)
 }
 
+#[tauri::command]
+pub(crate) async fn share_accept(state: State<'_, AppState>, share: String, revision: u64) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::accept(&vault, &path, &share, revision))
+        .await?
+        .map_err(text)
+}
+
+#[tauri::command]
+pub(crate) async fn share_decline(state: State<'_, AppState>, share: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::decline(&vault, &path, &share))
+        .await?
+        .map_err(text)
+}
+
 /// Stops sharing our own item, or gives up one shared with us.
 #[tauri::command]
 pub(crate) async fn share_leave(state: State<'_, AppState>, share: String) -> Reply<()> {

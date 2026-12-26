@@ -18,7 +18,7 @@ use tosh_core::{Data, Header, Vault, align_projects, merge, write_private};
 use client::Client;
 pub use client::{Activity, check_url};
 pub use oidc::{Login, Session, begin_sign_in};
-pub use share::{Member, Person, find_person, leave, members, remove_member, share};
+pub use share::{Invite, InvitedHost, Member, Person, accept, decline, find_person, leave, members, remove_member, share};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -74,6 +74,8 @@ pub struct Outcome {
     /// Whether the local vault changed.
     pub changed: bool,
     pub conflicts: usize,
+    /// Shares waiting for the user to accept or decline them.
+    pub pending: Vec<Invite>,
     /// Shares that could not be brought up to date, and why.
     pub problems: Vec<String>,
     /// Those of them on shares in the vault, where changes may not have been sent.
@@ -314,6 +316,7 @@ pub fn sync(slot: &Slot, path: &Path) -> Result<Outcome, Error> {
         match share::exchange(slot, path, &client, &mut current) {
             // What arrived, and our key, belong in the personal vault too.
             Ok(shared) => {
+                outcome.pending = shared.pending;
                 outcome.problems = shared.problems;
                 outcome.unsynced = shared.unsynced;
                 if shared.changed {

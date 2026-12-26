@@ -94,6 +94,8 @@ pub fn run(context: tauri::Context) {
             sync::share_add,
             sync::share_members,
             sync::share_remove,
+            sync::share_accept,
+            sync::share_decline,
             sync::share_leave,
         ])
         .run(context)

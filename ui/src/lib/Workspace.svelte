@@ -1,10 +1,11 @@
 <script>
   import { listen } from '@tauri-apps/api/event';
   import Braces from '@lucide/svelte/icons/braces';
+  import Inbox from '@lucide/svelte/icons/inbox';
   import LayoutGrid from '@lucide/svelte/icons/layout-grid';
   import ListX from '@lucide/svelte/icons/list-x';
   import Sync from './Sync.svelte';
-  import { signOut, startSync, syncSoon } from './sync.svelte.js';
+  import { signOut, startSync, sync, syncSoon } from './sync.svelte.js';
   import { tick } from 'svelte';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
@@ -13,6 +14,7 @@
   import GroupForm from './GroupForm.svelte';
   import HostForm from './HostForm.svelte';
   import Hosts from './Hosts.svelte';
+  import Invites from './Invites.svelte';
   import ShareDrawer from './ShareDrawer.svelte';
   import Keys from './Keys.svelte';
   import { closeMenu, contextMenu } from './menu.svelte.js';
@@ -40,6 +42,7 @@
   let sidebar = $state(), hosts = $state(), keys = $state(), snippets = $state();
 
   let sharing = $state(null); // { kind: 'folder' | 'host', id, name }
+  let reviewing = $state(false);
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
@@ -184,6 +187,11 @@
         <button class="ghost" title="Close tab" onclick={() => closeTab(tab.id)}><X size={14} /></button>
       </div>
     {/each}
+    {#if sync.pending.length}
+      <button class="tab home invites" onclick={() => (reviewing = true)}>
+        <Inbox size={15} />Shares waiting ({sync.pending.length})
+      </button>
+    {/if}
     {#if inTerminal}
       <button class={['tab', 'home', 'snippets', { on: panel }]} onclick={() => (panel = !panel)}>
         <Braces size={15} />Snippets
@@ -256,6 +264,10 @@
   />
 {/if}
 
+{#if reviewing}
+  <Invites onclose={() => (reviewing = false)} onchanged={refresh} />
+{/if}
+
 {#if editing}
   <HostForm
     host={editing}
@@ -277,6 +289,7 @@
   .tab .ghost { margin-right: 4px; padding: 3px; }
   .home { background: none; padding: 6px 14px; }
   .snippets { margin-left: auto; }
+  .invites { gap: 6px; color: var(--text); }
   .state { display: flex; color: #f5b83d; }
   .state.open { color: var(--accent); }
   .state.closed { color: var(--muted); }
