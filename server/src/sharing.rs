@@ -303,8 +303,10 @@ async fn remove_member(
 
 /// Refuses a document its owner has no space left for.
 fn make_room(app: &App, owner: &str, replacing: Option<&str>, doc: &Document) -> Reply<()> {
-    // Twice over: the current copy and the one in its history.
-    let need = 2 * doc.doc.len() as u64;
+    // Twice over: the current copy and the one in its history. Measured as saved.
+    let saved = serde_json::to_vec(doc).map_err(|e| internal(e.into()))?;
+    let need = 2 * saved.len() as u64;
+    drop(saved);
     let fits = app.store.make_room(owner, replacing, need, BYTES_PER_OWNER);
     fits.map_err(internal)?
         .then_some(())

@@ -258,8 +258,11 @@ impl Store {
     /// may use `cap`. Deleted shares go first, then old versions, oldest first.
     /// `false` if the current documents alone leave no room; nothing is removed
     /// then. `replacing` is the share whose document is about to be overwritten.
+    /// A replacement no larger than that document (`need` is twice its size) is
+    /// always let in, so that an owner already over `cap` can still shrink.
     pub(crate) fn make_room(&self, owner: &str, replacing: Option<&str>, need: u64, cap: u64) -> io::Result<bool> {
         let mut kept = need;
+        let mut grows = true;
         // (is a live share's history, when written, size, file)
         let mut spare = Vec::new();
         for (folder, live) in [("deleted-shares", false), ("shares", true)] {
@@ -276,8 +279,13 @@ impl Store {
                 };
                 if !live {
                     add(dir.join("doc.json"))?;
-                } else if replacing != Some(id.as_str()) {
-                    kept += size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
+                } else {
+                    let size = size_of(&dir.join("doc.json"))?.map_or(0, |(size, _)| size);
+                    if replacing == Some(id.as_str()) {
+                        grows = need / 2 > size;
+                    } else {
+                        kept += size;
+                    }
                 }
                 match fs::read_dir(dir.join("history")) {
                     Ok(entries) => {
@@ -290,7 +298,7 @@ impl Store {
                 }
             }
         }
-        if kept > cap {
+        if kept > cap && grows {
             return Ok(false);
         }
         let mut total = kept + spare.iter().map(|(_, _, size, _)| size).sum::<u64>();
@@ -510,6 +518,21 @@ mod tests {
         assert!(store.make_room("me", Some("live"), 1400, 1500).unwrap());
         assert!(dir.join("shares/theirs/history/1.json").exists());
         assert!(store.share_taken("old").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_owner_already_over_the_cap_may_shrink_but_not_grow() {
+        let (dir, store) = scratch("over");
+        add(&store, "one", "me", 1000);
+        add(&store, "two", "me", 1000);
+        let size = fs::metadata(dir.join("shares/one/doc.json")).unwrap().len();
+        let fits = |replacing, new| store.make_room("me", replacing, 2 * new, 500).unwrap();
+
+        assert!(!fits(None, 10));
+        assert!(!fits(Some("one"), size + 1));
+        assert!(fits(Some("one"), size));
+        assert!(fits(Some("one"), 10));
         fs::remove_dir_all(dir).unwrap();
     }
 

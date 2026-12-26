@@ -27,7 +27,8 @@ const BODY_LIMIT: usize = 8 * 1024 * 1024;
 /// For requests that carry no vault or document.
 const SMALL_BODY_LIMIT: usize = 16 * 1024;
 /// How many requests may handle a vault or document at once. Each can hold
-/// about three times `BODY_LIMIT`, and the service has 128 MB.
+/// about three times `BODY_LIMIT`, and the service has 192 MB, some of which
+/// uploads not yet given a turn also use (see `limits`).
 const LARGE_AT_ONCE: usize = 4;
 /// Of those, how many may be one account's. Two lets two devices sync at once.
 const LARGE_PER_ACCOUNT: usize = 2;

@@ -19,7 +19,7 @@ services:
       resources:
         limits:
           cpus: "0.50"
-          memory: 128M
+          memory: 192M
     logging:
       driver: json-file
       options:

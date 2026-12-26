@@ -56,13 +56,17 @@ every member, so the server only holds ciphertext.
   `deleted-shares/`, keeping only the latest version.
 - Each owner may use 256 MB for documents, old versions and deleted copies, and own 200 shares.
   When the space runs out, deleted copies and then the oldest versions are removed. An upload is
-  refused (507) only if current documents alone do not fit.
+  refused (507) only if current documents alone do not fit and it would add to them, so an owner
+  over the limit can still shrink a share.
 
 ## Limits
 
 A vault or document request may be 8 MB and any other 16 KB. Four vault or document requests run at
-once, at most two of them for one account; others wait. Once its headers have arrived, a request has 60 seconds to be answered. Slow
-headers are not timed out, so put a reverse proxy in front if that matters.
+once, at most two of them for one account; others wait. An upload takes one of the four only once
+it has arrived, and is dropped (408) after 10 seconds of silence. Uploads still arriving may hold
+16 MB between them, not counting the first 128 KB of each; beyond that they are refused (429).
+Once its headers have arrived, a request has 60 seconds to be answered. Slow headers are not timed
+out, so put a reverse proxy in front if that matters.
 
 ## What is stored
 
