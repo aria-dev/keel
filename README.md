@@ -62,7 +62,11 @@ To share, the owner enters the other person's email and sends them the **invite 
 `7KQ4M-XD2PA-9RHTW-C5N8E-J3FVB`) outside Tosh, for example by chat. They enter it with the key button at
 the top right, and the group or host opens under **Shared** at once. The code works once, lasts 7 days
 and only for that email. The owner's changes are signed, so the sync server cannot forge them or put
-back older ones, and arrive within about a minute. The sync server must be at least as new as the app.
+back older ones, and arrive within about a minute.
+
+Each person has their own SSH key for servers shared with them, made by Tosh and kept in their vault.
+The owner copies its public half from the sharing panel into `authorized_keys` on each server; the
+member then connects without being handed any key. The sync server must be at least as new as the app.
 
 ## Snippets
 

@@ -844,6 +844,12 @@ fn an_invite_code_gives_its_share_at_once() {
     let signing = ben.data().identity.unwrap().signing_public().unwrap();
     assert_eq!(asha.data().contact("ben@example.com").unwrap().signing, signing);
 
+    // Ben's key reaches Asha, signed by him.
+    let share = asha.data().shares[0].id.clone();
+    let members = tosh_sync::members(&asha.slot, &asha.sync, &share).unwrap();
+    let public = ben.data().identity.unwrap().ssh_public().unwrap().to_string();
+    assert_eq!(members[0].public_key, Some(format!("{public} tosh:ben@example.com")));
+
     asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
     asha.sync();
     ben.sync();

@@ -4982,6 +4982,7 @@ dependencies = [
  "tokio",
  "tosh-core",
  "tosh-server",
+ "tosh-ssh",
  "ureq",
  "zeroize",
 ]

@@ -263,6 +263,45 @@ impl Identity {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SignedKey {
+    key: String,
+    signature: String,
+}
+
+/// Tied to the share and the account, so it cannot be passed off elsewhere.
+fn key_message(share: &str, account: &str, key: &str) -> Vec<u8> {
+    ["tosh-ssh-key-v1", share, account, key].join("\0").into_bytes()
+}
+
+impl Identity {
+    /// Our SSH public key, signed for the owner of `share`. `None` if we have
+    /// no key yet.
+    pub fn signed_ssh_key(&self, share: &str, account: &str) -> Result<Option<String>> {
+        let Some(key) = self.ssh_public() else {
+            return Ok(None);
+        };
+        let signed = SignedKey {
+            signature: self.sign(&key_message(share, account, key))?,
+            key: key.into(),
+        };
+        serde_json::to_string(&signed).map(Some).map_err(|_| Error::Corrupt)
+    }
+}
+
+impl Contact {
+    /// The SSH public key in `signed`, if this person signed it for `share`.
+    /// The owner puts it on servers, so only a bare key is accepted: no options,
+    /// comment or second line.
+    pub fn ssh_key(&self, share: &str, signed: &str) -> Option<String> {
+        let SignedKey { key, signature } = serde_json::from_str(signed).ok()?;
+        let body = key.strip_prefix("ssh-ed25519 ")?;
+        let bare = !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+        let message = key_message(share, &self.account, &key);
+        (bare && verified(&self.signing, &message, &signature)).then_some(key)
+    }
+}
+
 /// Whether `signature` over `message` was made by the holder of `signing`.
 pub(crate) fn verified(signing: &str, message: &[u8], signature: &str) -> bool {
     let check = || -> Option<()> {
@@ -326,6 +365,34 @@ mod tests {
         assert_eq!(contact.email, "ben@example.com");
         assert_eq!(contact.signing, member.signing_public().unwrap());
         assert_eq!(contact.encryption, member.public_key().unwrap());
+    }
+
+    #[test]
+    fn an_ssh_key_is_taken_only_from_the_person_who_signed_it() {
+        let (mut member, other) = (Identity::generate(), Identity::generate());
+        member.set_ssh("private".into(), "ssh-ed25519 AAAAC3Nz+/= laptop");
+        let contact = |identity: &Identity| Contact {
+            email: "ben@example.com".into(),
+            account: "oidc-ben".into(),
+            encryption: identity.public_key().unwrap(),
+            signing: identity.signing_public().unwrap(),
+        };
+        let signed = member.signed_ssh_key("s", "oidc-ben").unwrap().unwrap();
+        assert_eq!(contact(&member).ssh_key("s", &signed).unwrap(), "ssh-ed25519 AAAAC3Nz+/=");
+        // Another share, another signer, or a swapped key.
+        assert!(contact(&member).ssh_key("t", &signed).is_none());
+        assert!(contact(&other).ssh_key("s", &signed).is_none());
+        assert!(contact(&member).ssh_key("s", &signed.replace("C3Nz", "EVIL")).is_none());
+
+        // Signed properly, but more than a key.
+        for extra in ["command=\"x\" ssh-ed25519 AAAA", "ssh-ed25519 AAAA\nssh-ed25519 BBBB", "ssh-rsa AAAA"] {
+            let signed = serde_json::to_string(&SignedKey {
+                signature: member.sign(&key_message("s", "oidc-ben", extra)).unwrap(),
+                key: extra.into(),
+            })
+            .unwrap();
+            assert!(contact(&member).ssh_key("s", &signed).is_none(), "{extra}");
+        }
     }
 
     #[test]

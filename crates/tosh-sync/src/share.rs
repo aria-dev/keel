@@ -55,6 +55,11 @@ pub struct Member {
     /// Left by a code: what shows their keys are theirs.
     #[serde(default, skip_serializing)]
     pub proof: Option<String>,
+    #[serde(default, skip_serializing)]
+    ssh_key: Option<String>,
+    /// Their SSH public key, once their signature on it has been checked.
+    #[serde(skip_deserializing)]
+    pub public_key: Option<String>,
 }
 
 /// A share offered to us and not yet accepted. Nothing of it is in the vault.
@@ -135,9 +140,16 @@ struct Me {
 /// This vault's keys, made on first use, with the public half of the one shares
 /// are sealed to published.
 fn publish(slot: &Slot, client: &Client) -> Result<(Identity, Me), Error> {
+    let pair = match data(slot)?.identity.as_ref().and_then(Identity::ssh_public) {
+        Some(_) => None,
+        None => Some(tosh_ssh::generate_key("tosh").map_err(|_| refusal("could not make your SSH key"))?),
+    };
     let identity = edit(slot, |d| {
         let identity = d.identity.get_or_insert_with(Identity::generate);
         identity.ensure_signing();
+        if let Some(pair) = pair {
+            identity.set_ssh(pair.private_key, &pair.public_key);
+        }
         identity.clone()
     })?;
     let body = json!({ "public_key": identity.public_key()? });
@@ -355,6 +367,18 @@ fn update(
         // may still have it.
         if link.base.is_none() {
             link.base = settings.shares.get(&link.id).cloned().map(Box::new);
+        }
+        // So that the owner can let us in to the servers.
+        if let Some(signed) = identity.signed_ssh_key(&link.id, me)? {
+            let key = identity.ssh_public().unwrap_or_default();
+            if link.sent_key != key {
+                match client.call("PUT", &format!("{url}/ssh-key"), Some(json!({ "ssh_key": signed }))) {
+                    Ok(_) => link.sent_key = key.into(),
+                    // A server from before this.
+                    Err(Error::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         edit(slot, |d| {
             // The group or host exists, so it keeps its place.
@@ -713,6 +737,16 @@ pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Err
     let me = publish(slot, &client)?.1.account;
     let mut members: Vec<Member> = parse(client.call("GET", &format!("/v1/shares/{share}/members"), None)?)?;
     members.retain(|m| m.account != me);
+    let vault = data(slot)?;
+    for member in &mut members {
+        let contact = vault.contact(&member.email).filter(|c| c.account == member.account);
+        let key = contact.zip(member.ssh_key.as_deref()).and_then(|(c, signed)| c.ssh_key(share, signed));
+        // Labelled, so the owner can tell whose it is on a server.
+        member.public_key = key.zip(contact).map(|(key, c)| {
+            let email: String = c.email.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+            format!("{key} tosh:{email}")
+        });
+    }
     Ok(members)
 }
 

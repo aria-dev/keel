@@ -12,6 +12,7 @@
   let waiting = $state([]);
   let code = $state('');
   let copied = $state(false);
+  let copiedKey = $state('');
   let error = $state('');
   let busy = $state(false);
 
@@ -65,6 +66,11 @@
   async function copy() {
     await navigator.clipboard.writeText(code);
     copied = true;
+  }
+
+  async function copyKey(member) {
+    await navigator.clipboard.writeText(member.public_key);
+    copiedKey = member.account;
   }
 
   async function cancel(pending) {
@@ -140,9 +146,18 @@
 
     {#if members.length}
       <h3>Shared with</h3>
+      {#if members.some((m) => m.public_key)}
+        <p class="muted">To let someone in, add their SSH key to <code>~/.ssh/authorized_keys</code> on each server.</p>
+      {/if}
       {#each members as member (member.account)}
         <div class="member">
-          <span><strong>{member.name}</strong><span class="muted">{member.email}</span></span>
+          <span>
+            <strong>{member.name}</strong><span class="muted">{member.email}</span>
+            {#if !member.public_key}<span class="muted">SSH key not received yet</span>{/if}
+          </span>
+          {#if member.public_key}
+            <button type="button" onclick={() => copyKey(member)}>{copiedKey === member.account ? 'Copied' : 'Copy SSH key'}</button>
+          {/if}
           <button type="button" disabled={busy} onclick={() => remove(member)}>Remove</button>
         </div>
       {/each}

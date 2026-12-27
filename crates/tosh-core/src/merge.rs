@@ -53,7 +53,7 @@ fn identity(ours: &Data, theirs: &Data) -> Option<Identity> {
         return ours.identity.clone();
     };
     if let Some(ours) = &ours.identity {
-        chosen.take_signing(ours);
+        chosen.take_missing(ours);
     }
     Some(chosen)
 }

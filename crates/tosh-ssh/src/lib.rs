@@ -40,6 +40,8 @@ pub struct Target {
 pub enum Credential {
     /// Do what `ssh` does: keyless login (Tailscale SSH), key files, then the agent.
     Auto {
+        /// A private key held in the vault, tried before any file.
+        own_key: Option<Zeroizing<String>>,
         identity_files: Vec<PathBuf>,
         use_agent: bool,
     },
@@ -260,11 +262,18 @@ async fn authenticate(
             return with_key(handle, &user, key).await;
         }
         Credential::Auto {
+            own_key,
             identity_files,
             use_agent,
         } => {
             if handle.authenticate_none(user.clone()).await?.success() {
                 return Ok(true);
+            }
+            if let Some(text) = own_key {
+                let key = decode_secret_key(&text, None).map_err(|_| Error::BadKey)?;
+                if with_key(handle, &user, key).await? {
+                    return Ok(true);
+                }
             }
             for file in identity_files {
                 // Missing and passphrase-protected files are skipped; the agent may hold them.

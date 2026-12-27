@@ -164,6 +164,7 @@ async fn unread_output_stops_the_server_but_not_the_keyboard() {
     let port = serve_with(move || server.clone()).await;
     let mut to = target(port, "", None);
     to.credential = Credential::Auto {
+        own_key: None,
         identity_files: Vec::new(),
         use_agent: false,
     };
@@ -172,6 +173,7 @@ async fn unread_output_stops_the_server_but_not_the_keyboard() {
     };
     let mut to = target(port, "", Some(fingerprint));
     to.credential = Credential::Auto {
+        own_key: None,
         identity_files: Vec::new(),
         use_agent: false,
     };
@@ -204,4 +206,55 @@ fn generated_keys_can_be_read_back() {
     let pair = generate_key("test").unwrap();
     assert_eq!(public_key_of(&pair.private_key, None).unwrap(), pair.public_key);
     assert!(public_key_of("not a key", None).is_err());
+}
+
+/// A server with one public key in its `authorized_keys`.
+struct Keyed(String);
+
+impl server::Handler for Keyed {
+    type Error = russh::Error;
+
+    async fn auth_publickey(&mut self, _: &str, key: &russh::keys::PublicKey) -> Result<Auth, Self::Error> {
+        Ok(if key.to_openssh().is_ok_and(|k| k.starts_with(&self.0)) {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+}
+
+/// How a member gets into a server shared with them.
+#[tokio::test]
+async fn a_key_from_the_vault_signs_in_without_any_file_or_agent() {
+    let (ours, other) = (generate_key("tosh").unwrap(), generate_key("tosh").unwrap());
+    let installed = ours.public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let port = serve_with(move || Keyed(installed.clone())).await;
+    let with = |key: &str, fingerprint: Option<String>| {
+        let mut to = target(port, "", fingerprint);
+        to.credential = Credential::Auto {
+            own_key: Some(key.to_string().into()),
+            identity_files: Vec::new(),
+            use_agent: false,
+        };
+        to
+    };
+    let Err(Error::UnknownHost { fingerprint }) = connect(with(&ours.private_key, None), 80, 24).await else {
+        panic!("expected an unseen host");
+    };
+    assert!(matches!(
+        connect(with(&other.private_key, Some(fingerprint.clone())), 80, 24).await,
+        Err(Error::AuthFailed)
+    ));
+    let (session, _events) = connect(with(&ours.private_key, Some(fingerprint)), 80, 24).await.unwrap();
+    session.close().await;
 }
