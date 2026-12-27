@@ -100,6 +100,11 @@ For someone who has lost both their master password and recovery key. `DELETE /v
 - The old vault is moved to `users/<account>/reset-vaults/<revision>.json` (the newest 5 are kept).
   Deleted shares are in `deleted-shares/`.
 
+Until a new vault is saved, `PUT /v1/vault` answers 410 and writes nothing unless the body has
+`"fresh": true`, so that a device signed in from before the reset cannot put the old vault back.
+Send `fresh` only when the user is setting up a new vault. Each reset that changed something is
+logged with the account id.
+
 Anyone holding the account's token can do this. To put the vault back, which only helps if the old
 master password or recovery key turns up, stop the server and run as its user, with `N` the file
 to restore. The revision must end up higher than the current one:

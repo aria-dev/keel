@@ -169,6 +169,9 @@ async fn signed_in(app: &App, oidc: &Oidc, token: &str) -> Result<SignedIn, Stat
 struct Upload {
     base: u64,
     vault: String,
+    /// Says a new vault is meant, which is the only kind a reset account takes.
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Serialize)]
@@ -191,6 +194,10 @@ async fn upload(
     Json(body): Json<Upload>,
 ) -> Result<Json<Saved>, StatusCode> {
     let _writing = app.writes.lock().await;
+    // A device signed in from before the reset would put the old vault back.
+    if !body.fresh && app.store.was_reset(&user).map_err(internal)? {
+        return Err(StatusCode::GONE);
+    }
     let saved = app.store.save(&user, body.base, body.vault).map_err(internal)?;
     saved
         .map(|revision| Json(Saved { revision }))
@@ -217,10 +224,13 @@ async fn reset(State(app): State<Arc<App>>, who: Caller, Json(body): Json<Reset>
         }
     };
     let _writing = app.writes.lock().await;
-    sharing::leave_all(&app, &user, email.as_deref())?;
-    app.store.delete_profile(&user).map_err(internal)?;
+    let left = sharing::leave_all(&app, &user, email.as_deref())?;
+    let unpublished = app.store.delete_profile(&user).map_err(internal)?;
     // Last: an account without a vault has been reset in full.
-    app.store.reset_vault(&user).map_err(internal)?;
+    let emptied = app.store.reset_vault(&user).map_err(internal)?;
+    if left || unpublished || emptied {
+        eprintln!("account reset: {user}");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

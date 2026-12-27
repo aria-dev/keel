@@ -207,14 +207,15 @@ impl Store {
         Ok(Some(next.revision))
     }
 
-    /// Leaves the account without a vault, one revision on, so that no device
-    /// takes it for the one it last saw. The vault is set aside in
-    /// `reset-vaults/`, which uploads and history trimming never touch.
-    /// Callers must not run this and a save at once.
-    pub(crate) fn reset_vault(&self, user: &str) -> io::Result<()> {
+    /// Leaves the account without a vault, one revision on. The revision alone
+    /// stops no device, which could download it and upload its old vault on
+    /// top, so uploads must also check `was_reset`. The vault is set aside in
+    /// `reset-vaults/`, which uploads and history trimming never touch. Says
+    /// whether there was a vault. Callers must not run this and a save at once.
+    pub(crate) fn reset_vault(&self, user: &str) -> io::Result<bool> {
         let current = self.load(user)?;
         if current.vault.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let dir = self.dir(user);
         let aside = dir.join("reset-vaults");
@@ -230,11 +231,27 @@ impl Store {
             vault: None,
         };
         let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
-        save_version(&dir, "vault.json", next.revision, &bytes)
+        save_version(&dir, "vault.json", next.revision, &bytes)?;
+        Ok(true)
     }
 
-    pub(crate) fn delete_profile(&self, account: &str) -> io::Result<()> {
-        remove_if_there(&self.dir(account).join("profile.json"))
+    /// Whether the account was reset and has had no vault since.
+    pub(crate) fn was_reset(&self, user: &str) -> io::Result<bool> {
+        let path = self.dir(user).join("vault.json");
+        // Only an empty vault is this small, so a full one is not read.
+        if !size_of(&path)?.is_some_and(|(size, _)| size <= 64) {
+            return Ok(false);
+        }
+        let stored: Option<Stored> = read_json(&path)?;
+        Ok(stored.is_some_and(|s| s.revision > 0 && s.vault.is_none()))
+    }
+
+    /// Says whether there was one.
+    pub(crate) fn delete_profile(&self, account: &str) -> io::Result<bool> {
+        let path = self.dir(account).join("profile.json");
+        let had = path.try_exists()?;
+        remove_if_there(&path)?;
+        Ok(had)
     }
 
     pub(crate) fn profile(&self, account: &str) -> io::Result<Option<Profile>> {

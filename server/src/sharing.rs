@@ -486,12 +486,15 @@ async fn remove_member(
 
 /// Deletes the shares `account` owns and takes it out of everyone else's, along
 /// with invites that would let it back in. `email` is where it can be invited
-/// now. Callers must hold the write lock. Safe to run again after a failure.
-pub(crate) fn leave_all(app: &App, account: &str, email: Option<&str>) -> Reply<()> {
+/// now. Says whether there was any share to leave. Callers must hold the write
+/// lock. Safe to run again after a failure.
+pub(crate) fn leave_all(app: &App, account: &str, email: Option<&str>) -> Reply<bool> {
+    let mut left = false;
     let email = email.map(str::to_lowercase);
     for (id, mut share) in app.store.shares().map_err(internal)? {
         if share.owner == account {
             delete_share(app, &id)?;
+            left = true;
         } else if let Some(gone) = share.members.remove(account) {
             let was = gone.email.to_lowercase();
             // First, as in `remove_member`.
@@ -500,9 +503,10 @@ pub(crate) fn leave_all(app: &App, account: &str, email: Option<&str>) -> Reply<
                 to == was || email.as_ref() == Some(&to)
             })?;
             app.store.save_share(&id, &share).map_err(internal)?;
+            left = true;
         }
     }
-    Ok(())
+    Ok(left)
 }
 
 fn delete_share(app: &App, id: &str) -> Reply<()> {

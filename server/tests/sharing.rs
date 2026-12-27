@@ -606,10 +606,21 @@ fn a_reset_empties_one_account_and_leaves_the_others_alone() {
     assert_eq!(f.call(&asha, "POST", "/v1/people", Some(wanted)).0, 200);
     assert_eq!(vault(&ravi), json!({ "revision": 1, "vault": "ravi-1" }));
 
-    // Old devices are refused; a fresh start is accepted. The old vault stays
-    // however many uploads follow.
-    assert_eq!(put(&asha, 2, "stale"), 409);
-    for base in 3..30 {
+    // Old devices are refused, even one which downloads first and so has the
+    // right revision. The old vault stays however many uploads follow.
+    assert_eq!(put(&asha, 2, "stale"), 410);
+    let seen = vault(&asha)["revision"].as_u64().unwrap();
+    assert_eq!(put(&asha, seen, "stale"), 410);
+    assert_eq!(vault(&asha), empty);
+    let fresh = |base: u64| {
+        let body = json!({ "base": base, "vault": "new", "fresh": true });
+        f.call(&asha, "PUT", "/v1/vault", Some(body)).0
+    };
+    assert_eq!(fresh(2), 409);
+    assert_eq!(fresh(seen), 200);
+    // With a vault there again, `fresh` changes nothing.
+    assert_eq!(fresh(seen), 409);
+    for base in 4..30 {
         assert_eq!(put(&asha, base, "new"), 200);
     }
     let kept = f.dir.join("users").join(&asha_id).join("reset-vaults/2.json");
@@ -627,5 +638,8 @@ fn a_reset_of_an_account_with_no_vault_changes_no_revision() {
     assert_eq!(f.call(&new, "DELETE", "/v1/vault", erase).0, 204);
     let vault = f.call(&new, "GET", "/v1/vault", None).1;
     assert_eq!(vault, json!({ "revision": 0, "vault": null }));
+    // Never reset, so a first upload needs no `fresh`.
+    let first = Some(json!({ "base": 0, "vault": "v" }));
+    assert_eq!(f.call(&new, "PUT", "/v1/vault", first).0, 200);
     std::fs::remove_dir_all(&f.dir).unwrap();
 }
