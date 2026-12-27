@@ -142,6 +142,7 @@
     {:else if erasing === 'server'}
       <EraseConfirm title="Start afresh" action="Erase the server's vault" onconfirm={eraseServer} oncancel={() => (erasing = null)}>
         <p>Deletes the vault on the server, with all the hosts, keys and snippets in it. This cannot be undone.</p>
+        <p>What you share ends and you leave what others shared. <strong>SSH keys Tosh added to your servers for others stay there</strong>: remove the lines ending <code>tosh:their email</code> from <code>authorized_keys</code> yourself.</p>
         <p>Your other devices stop syncing and keep their own copies. You then create a new master password.</p>
       </EraseConfirm>
     {:else}
