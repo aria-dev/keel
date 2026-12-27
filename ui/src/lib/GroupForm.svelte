@@ -6,7 +6,7 @@
   import SessionFields from './SessionFields.svelte';
   import { inherited } from './inherit.js';
 
-  let { group, folders, keys, shares, onclose, onsaved } = $props();
+  let { group, folders, keys, shares, sharedAccess, onclose, onsaved } = $props();
 
   const initial = untrack(() => $state.snapshot(group));
   let name = $state(initial.name);
@@ -50,7 +50,7 @@
     <label>Username <input bind:value={username} placeholder={parent.username || 'not set'} spellcheck="false" autocapitalize="off" /></label>
     <label class="port">Port <input type="number" bind:value={port} min="1" max="65535" placeholder={String(parent.port ?? 22)} /></label>
   </div>
-  <AuthFields bind:kind bind:password bind:keyId {keys} group={parent.auth} keepsPassword={initial.auth_kind === 'password'} />
+  <AuthFields bind:kind bind:password bind:keyId {keys} group={parent.auth} toshKey={sharedAccess?.groups.includes(initial.id) ? sharedAccess.fingerprint : null} keepsPassword={initial.auth_kind === 'password'} />
   <SessionFields bind:mosh bind:tmux group={parent} />
 </Drawer>
 
