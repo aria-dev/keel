@@ -1,5 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 
+/** The hosted server; anyone self-hosting chooses their own at sign-in. */
+export const DEFAULT_SERVER = import.meta.env.VITE_TOSH_SERVER || '';
+
 export const api = {
   status: () => invoke('vault_status'),
   create: (password) => invoke('vault_create', { password }),

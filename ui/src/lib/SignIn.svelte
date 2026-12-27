@@ -1,6 +1,6 @@
-<!-- Server address plus either a browser sign-in or a token. -->
+<!-- One button for the usual server; another server or a token on request. -->
 <script>
-  import { api } from './api.js';
+  import { api, DEFAULT_SERVER } from './api.js';
 
   let {
     server = $bindable(''),
@@ -11,6 +11,7 @@
   } = $props();
 
   let waiting = $state(false);
+  let other = $state(false);
   // A sign-in belongs to the server it was made for.
   let signedInTo = '';
   $effect(() => {
@@ -35,13 +36,26 @@
   }
 </script>
 
-<label>Server <input bind:value={server} required placeholder="https://sync.example.com" spellcheck="false" autocapitalize="off" /></label>
 {#if account}
   <p class="muted">Signed in as <strong>{account}</strong></p>
 {:else if waiting}
-  <p class="muted">Finish signing in in your browser…</p>
+  <p class="muted">Finish signing in, then come back here…</p>
   <button type="button" onclick={api.syncSignInCancel}>Cancel</button>
 {:else}
-  <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in with your account</button>
-  <label>Or paste a token <input type="password" bind:value={token} autocomplete="off" /></label>
+  <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in</button>
 {/if}
+{#if !account && !waiting}
+  <details bind:open={other}>
+    <summary class="muted">Use another server</summary>
+    <label>Server <input bind:value={server} placeholder="https://sync.example.com" spellcheck="false" autocapitalize="off" /></label>
+    <label>Or paste a token <input type="password" bind:value={token} autocomplete="off" /></label>
+  </details>
+  {#if !other && server !== DEFAULT_SERVER}<p class="muted">Server: {server}</p>{/if}
+{/if}
+
+<style>
+  summary { cursor: pointer; font-size: 12px; }
+  details[open] { display: flex; flex-direction: column; gap: 10px; }
+  details[open] summary { margin-bottom: 10px; }
+  p { margin: 0; }
+</style>

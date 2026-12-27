@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 mod menu;
 mod sessions;
+#[cfg(target_os = "macos")]
+mod sign_in_window;
 mod sync;
 mod vault;
 

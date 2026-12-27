@@ -25,6 +25,12 @@ TOSH_OIDC_GROUP=tosh-users
 
 The issuer must match the provider's **OpenID Configuration Issuer** exactly, including the final `/`.
 
+## In the app
+
+macOS shows the sign-in page in the system's own window over Tosh; other systems use the
+default browser. Both return to the loopback redirect above. Disabling someone in Authentik
+ends their sync when the current access token expires.
+
 ## What sign-in does not do
 
 It decides who may sync. The vault is still encrypted with the master password, which the
