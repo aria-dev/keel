@@ -57,4 +57,7 @@ export const api = {
   syncNow: () => invoke('sync_now'),
   syncDisconnect: () => invoke('sync_disconnect'),
   syncRestore: (server, token, password) => invoke('sync_restore', { server, token, password }),
+  syncAccount: () => invoke('sync_account'),
+  syncEraseServer: (server, token) => invoke('sync_erase_server', { server, token }),
+  eraseDevice: () => invoke('erase_device'),
 };

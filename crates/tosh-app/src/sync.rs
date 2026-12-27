@@ -211,6 +211,39 @@ pub(crate) async fn sync_sign_out(state: State<'_, AppState>, discard: bool) -> 
     Ok(result)
 }
 
+/// Who this device syncs as, which the lock screen shows.
+#[tauri::command]
+pub(crate) fn sync_account(state: State<'_, AppState>) -> Option<tosh_sync::Account> {
+    tosh_sync::account(&state.sync_path)
+}
+
+/// The way out of a lock nobody can open: ends the sessions and removes all
+/// that Tosh keeps on this device. Needs no password; `~/.ssh` and the server
+/// are left alone.
+#[tauri::command]
+pub(crate) async fn erase_device(state: State<'_, AppState>) -> Reply<()> {
+    state.sign_in_cancelled.store(true, Ordering::Relaxed);
+    state.sessions.close_all().await;
+    // A sync in progress finishes first, so that it cannot write files back.
+    let _turn = state.syncing.lock().await;
+    *crate::vault::slot(&state) = None;
+    *pending(&state.signed_in) = None;
+    tosh_sync::erase(&state.vault_path, &state.sync_path).map_err(text)
+}
+
+/// Deletes the server's vault, whose password has been lost.
+#[tauri::command]
+pub(crate) async fn sync_erase_server(state: State<'_, AppState>, server: String, token: String) -> Reply<()> {
+    let token = Zeroizing::new(token);
+    let signed_in = Arc::clone(&state.signed_in);
+    exclusive(&state, move || {
+        let mut session = pending(&signed_in);
+        tosh_sync::erase_server_vault(&server, credential(&token, &mut session)?)
+    })
+    .await?
+    .map_err(text)
+}
+
 /// Creates this device's vault from the one on the server.
 #[tauri::command]
 pub(crate) async fn sync_restore(

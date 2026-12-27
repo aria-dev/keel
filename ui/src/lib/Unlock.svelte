@@ -1,6 +1,7 @@
 <script>
   import { api, DEFAULT_SERVER } from './api.js';
   import SignIn from './SignIn.svelte';
+  import EraseConfirm from './EraseConfirm.svelte';
 
   let { status, onunlocked } = $props();
 
@@ -19,6 +20,14 @@
   let token = $state('');
   let account = $state('');
   let syncProblem = $state('');
+
+  // Which erasing is being confirmed: 'device', 'server' or none.
+  let erasing = $state(null);
+  // Who this device syncs as, for someone who has forgotten.
+  let synced = $state(null);
+  $effect(() => {
+    if (status === 'locked') api.syncAccount().then((a) => (synced = a), () => {});
+  });
 
   const firstRun = $derived(status === 'missing');
   const signingIn = $derived(firstRun && step === 'signin');
@@ -55,8 +64,23 @@
 
   function back() {
     skipped = false;
+    erasing = null;
     step = 'signin';
     password = repeat = error = token = account = '';
+  }
+
+  async function eraseDevice() {
+    await api.eraseDevice();
+    // Preferences go too, and a reload starts the app as on first launch.
+    localStorage.clear();
+    location.reload();
+  }
+
+  async function eraseServer() {
+    await api.syncEraseServer(server, token);
+    erasing = null;
+    password = repeat = error = '';
+    step = 'create';
   }
 
   async function createVault() {
@@ -106,8 +130,25 @@
       <p class="key mono">{newRecoveryKey}</p>
       {#if syncProblem}<p class="error">Not syncing yet: {syncProblem} Open Sync to connect.</p>{/if}
       <button class="primary" onclick={onunlocked}>I have saved it</button>
+    {:else if erasing === 'device'}
+      <EraseConfirm title="Erase this device" action="Erase this device" onconfirm={eraseDevice} oncancel={() => (erasing = null)}>
+        <p>Removes your vault, sync settings and preferences from this device and closes open sessions. Your <code>~/.ssh</code> folder is not touched.</p>
+        {#if synced}
+          <p>What was last synced stays on {synced.server}. You need {synced.account ? 'to sign in' : 'your token'} and the master password to get it back. Changes not yet synced are lost.</p>
+        {:else}
+          <p><strong>If this device does not sync, everything in Tosh is lost for good.</strong> Anything synced stays on the server.</p>
+        {/if}
+      </EraseConfirm>
+    {:else if erasing === 'server'}
+      <EraseConfirm title="Start afresh" action="Erase the server's vault" onconfirm={eraseServer} oncancel={() => (erasing = null)}>
+        <p>Deletes the vault on the server, with all the hosts, keys and snippets in it. This cannot be undone.</p>
+        <p>Your other devices stop syncing and keep their own copies. You then create a new master password.</p>
+      </EraseConfirm>
     {:else}
       <h1>{title}</h1>
+      {#if status === 'locked' && synced}
+        <p class="muted">{synced.account ? `Signed in as ${synced.account} on` : 'Syncs with'} <span class="mono">{synced.server}</span></p>
+      {/if}
       {#if signingIn}
         <p class="muted">Sign in to get your hosts and keys on every device.</p>
       {:else if creating}
@@ -140,11 +181,15 @@
         {:else}
           <button class="primary" disabled={busy}>{busy ? 'Working…' : creating ? 'Create vault' : 'Unlock'}</button>
           {#if firstRun}
+            {#if downloading}
+              <button type="button" class="ghost" disabled={busy} onclick={() => (erasing = 'server')}>I've lost this password: start afresh</button>
+            {/if}
             <button type="button" class="ghost" onclick={back}>Back</button>
           {:else}
             <button type="button" class="ghost" onclick={() => { recovering = !recovering; error = ''; }}>
               {recovering ? 'Back to unlock' : 'Forgot password?'}
             </button>
+            <button type="button" class="ghost" disabled={busy} onclick={() => (erasing = 'device')}>Erase this device</button>
           {/if}
         {/if}
       </form>
