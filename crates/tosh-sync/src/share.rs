@@ -13,6 +13,8 @@ use crate::client::Client;
 use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
 
 const RECEIVED: &str = "Shared with me";
+/// Fixed, so that two devices creating it before syncing make one.
+const RECEIVED_ID: &str = "shared-with-me";
 
 #[derive(Deserialize)]
 struct Summary {
@@ -155,7 +157,7 @@ fn received_project(data: &mut Data) -> String {
     if let Some(project) = data.projects.iter().find(|p| p.name == RECEIVED) {
         return project.id.clone();
     }
-    let id = new_id();
+    let id = RECEIVED_ID.to_string();
     data.upsert_project(Project {
         id: id.clone(),
         name: RECEIVED.into(),
@@ -587,6 +589,8 @@ fn end_if_unused(slot: &Slot, client: &Client, settings: &Settings, share: &str)
 
 /// Withdraws a code not yet used.
 pub fn cancel_invite(slot: &Slot, path: &Path, id: &str) -> Result<(), Error> {
+    // Another device may have made a code, or this one may have been used.
+    crate::sync(slot, path)?;
     let (settings, client) = account(slot, path)?;
     let Some(code) = data(slot)?.codes.iter().find(|c| c.id == id).cloned() else {
         return Ok(());
@@ -617,12 +621,28 @@ pub fn redeem(slot: &Slot, path: &Path, code: &str) -> Result<String, Error> {
     if parcel.share != held.share || parcel.expires <= now() {
         return Err(refusal(BAD_CODE));
     }
+    // Whoever makes a code writes the email in it. The server must agree that
+    // the account and key behind the invite are that person's.
+    let sender = parcel.owner(&held.owner);
+    // With this client: another would renew the sign-in, and ours is saved below.
+    let found = client.call("POST", "/v1/people", Some(json!({ "email": sender.email })));
+    let person: Person = parse(found.map_err(|e| match e {
+        Error::NotFound => refusal(format!("{} is not known to the server", sender.email)),
+        other => other,
+    })?)?;
+    if person.account != sender.account || person.public_key != sender.encryption {
+        return Err(refusal(format!(
+            "that code does not come from {}; do not use it, and check with them",
+            sender.email
+        )));
+    }
+    // Kept first: should the answer be lost, the share is still recognised.
+    edit(slot, |d| d.pin(sender))?;
     let body = json!({
         "sealed_key": parcel.sealed_key(&identity)?,
         "proof": offer.proof(&parcel, &identity, &me.account)?,
     });
     client.call("POST", &format!("{url}/redeem"), Some(body))?;
-    edit(slot, |d| d.pin(parcel.owner(&held.owner)))?;
     // Entering the code was the consent, so nothing further is asked.
     if !data(slot)?.shares.iter().any(|l| l.id == held.share) {
         let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
@@ -633,7 +653,8 @@ pub fn redeem(slot: &Slot, path: &Path, code: &str) -> Result<String, Error> {
             save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
         }
     }
-    crate::sync(slot, path)?;
+    // The share is in by now; a failure here is put right at the next sync.
+    let _ = crate::sync(slot, path);
     Ok(parcel.email.clone())
 }
 
@@ -674,7 +695,12 @@ fn confirm(
             d.codes.retain(|c| c.id != code.id);
         })?;
         if expired {
-            problems.push(format!("The invite code for {} expired unused.", code.email));
+            let joined = listed.iter().any(|m| m.email.eq_ignore_ascii_case(&code.email));
+            problems.push(if joined {
+                format!("{} is in the share, but their keys could not be confirmed. Remove them and send a new code.", code.email)
+            } else {
+                format!("The invite code for {} expired unused.", code.email)
+            });
             end_if_unused(slot, client, settings, &code.share)?;
         }
     }

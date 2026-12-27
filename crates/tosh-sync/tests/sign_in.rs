@@ -865,3 +865,44 @@ fn an_invite_code_gives_its_share_at_once() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_code_claiming_to_be_someone_else_is_refused() {
+    let dir = std::env::temp_dir().join(format!("tosh-claim-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+    let _asha = Device::new(&dir, &provider, &server, "asha");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    let mallory = Device::new(&dir, &provider, &server, "mallory");
+
+    // Mallory's own share and code, with Asha's email written in the parcel.
+    let identity = mallory.data().identity.unwrap();
+    let link = tosh_core::Link::new(new_id(), Root::Folder, "g".into(), String::new());
+    let (code, text) = tosh_core::Code::new("ben@example.com", (&link.id, "g"), 4_000_000_000).unwrap();
+    let tokens: serde_json::Value = serde_json::from_str(&provider.tokens("mallory")).unwrap();
+    let post = |path: &str, body: serde_json::Value| {
+        ureq::post(format!("{server}{path}"))
+            .header("authorization", format!("Bearer {}", tokens["access_token"].as_str().unwrap()))
+            .header("content-type", "application/json")
+            .send(body.to_string())
+            .unwrap();
+    };
+    let sealed_key = link.key_for(&identity.public_key().unwrap()).unwrap();
+    post("/v1/shares", serde_json::json!({ "id": link.id, "sealed_key": sealed_key, "doc": "x" }));
+    let parcel = code.parcel(&identity, "asha@example.com", &link).unwrap();
+    post(
+        "/v1/invites",
+        serde_json::json!({ "id": code.id, "share": link.id, "email": "ben@example.com", "parcel": parcel }),
+    );
+
+    let refused = tosh_sync::redeem(&ben.slot, &ben.sync, &text).unwrap_err().to_string();
+    assert!(refused.contains("does not come from"), "{refused}");
+    assert!(ben.data().contacts.is_empty() && ben.data().shares.is_empty());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

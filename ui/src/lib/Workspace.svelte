@@ -247,7 +247,7 @@
       {:else if view === 'hosts'}
         <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {:else if view === 'shared'}
-        <Hosts shared {tree} projectId={sharedId} bind:folderId={sharedFolderId} onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
+        <Hosts shared ownProject={projectId} {tree} projectId={sharedId} bind:folderId={sharedFolderId} onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {/if}
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->

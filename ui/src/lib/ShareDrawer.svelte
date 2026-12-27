@@ -129,7 +129,7 @@
     {/if}
 
     {#if waiting.length}
-      <h3>Waiting for an answer</h3>
+      <h3>Codes not used yet</h3>
       {#each waiting as pending (pending.id)}
         <div class="member">
           <span><strong>{pending.email}</strong><span class="muted">Code expires {day(pending.expires)}</span></span>

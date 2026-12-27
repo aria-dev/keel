@@ -25,7 +25,7 @@
   import { sync } from './sync.svelte.js';
 
   // `shared` is the screen of what others share with us: nothing new starts at its top.
-  let { tree, projectId, shared = false, folderId = $bindable(), onopen, onedit, oneditgroup, onshare, onchanged } = $props();
+  let { tree, projectId, shared = false, ownProject = projectId, folderId = $bindable(), onopen, onedit, oneditgroup, onshare, onchanged } = $props();
 
   let search = $state('');
   let notice = $state('');
@@ -170,8 +170,11 @@
     // The copy of a host shared with us is our own, but its address is still theirs: no group credentials.
     const received = tree.shares.some((s) => !s.mine && s.root === id);
     const auth = kind === 'key' ? { kind, key_id } : { kind: received && kind === 'inherit' ? 'auto' : kind };
+    // A copy of a host at the top of Shared is ours, so it goes to our project.
+    const moved = shared && !fields.folder_id ? { project_id: ownProject } : {};
+    if (moved.project_id === '') return say('Create a project first, to keep the copy in.');
     try {
-      await api.saveHost({ ...fields, id: null, label: `${label} copy`, auth });
+      await api.saveHost({ ...fields, ...moved, id: null, label: `${label} copy`, auth });
       await onchanged();
     } catch (e) {
       say(String(e));
