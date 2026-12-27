@@ -389,7 +389,7 @@
             {@render handle('group', group.id, group.name)}
             <button class="main" onclick={() => (folderId = group.id)}>
               <span class="badge" style:background={colour(group.id)}><Folder size={20} /></span>
-              <span class="text"><strong>{group.name}</strong><span class="muted">{count(group.id)} {count(group.id) === 1 ? 'host' : 'hosts'}{shareLabel(group.id) && ` · ${shareLabel(group.id)}`}</span></span>
+              <span class="text"><strong>{group.name}</strong><span class="muted">{count(group.id)} {count(group.id) === 1 ? 'host' : 'hosts'}</span>{#if shareLabel(group.id)}<span class="muted">{shareLabel(group.id)}</span>{/if}</span>
             </button>
             {#if tree.shares.some((s) => s.root === group.id) || (canShare && !shareOf(group.id, group.parent_id))}
               <button class="ghost" title="Sharing" onclick={() => onshare({ kind: 'folder', id: group.id, name: group.name })}><Users size={15} /></button>
@@ -415,7 +415,7 @@
             {#if !term}{@render handle('host', host.id, host.label)}{/if}
             <button class="main" onclick={() => onopen(host)}>
               <span class="badge" style:background={colour(host.id)}><Server size={20} /></span>
-              <span class="text"><strong>{host.label}</strong><span class="muted">{target(host)}{shareLabel(host.id) && ` · ${shareLabel(host.id)}`}</span></span>
+              <span class="text"><strong>{host.label}</strong><span class="muted">{target(host)}</span>{#if shareLabel(host.id)}<span class="muted">{shareLabel(host.id)}</span>{/if}</span>
             </button>
             {#if tree.shares.some((s) => s.root === host.id) || (canShare && !shareOf(host.id, host.folder_id))}
               <button class="ghost" title="Sharing" onclick={() => onshare({ kind: 'host', id: host.id, name: host.label })}><Users size={15} /></button>

@@ -90,7 +90,7 @@
   }
 </script>
 
-<Drawer title="Share {item.name}" {error} {action} {busy} {onclose} onsave={submit}>
+<Drawer title={theirs ? `${item.name}, shared with you` : `Share ${item.name}`} {error} {action} {busy} {onclose} onsave={submit}>
   {#if theirs}
     <p class="muted">Shared by {share.owner}. Changes you make are seen only by you. Their changes still arrive for everything you have not changed.</p>
     {#if share.changed.length}

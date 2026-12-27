@@ -43,6 +43,8 @@
 </script>
 
 <Drawer title="Shared with you" {error} action={null} {onclose} onsave={() => {}}>
+  <!-- The answered item is gone before the sync that follows has finished. -->
+  {#if busy && !held.length && !sync.pending.length}<p class="muted">Finishing…</p>{/if}
   {#each held as h (h.share.id + h.host)}
     <article>
       <strong>{h.label}, shared by {h.share.owner}</strong>
