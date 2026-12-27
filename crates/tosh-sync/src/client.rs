@@ -159,13 +159,34 @@ impl Client {
         serde_json::from_str(&text).map_err(|_| unexpected())
     }
 
+    /// Deletes the account's vault.
+    pub fn erase(&self) -> Result<(), Error> {
+        let response = self
+            .agent
+            .delete(format!("{}/v1/vault", self.base))
+            .header("Authorization", self.authorization.as_str())
+            .header("Content-Type", "application/json")
+            .force_send_body()
+            .send(r#"{"confirm":"erase"}"#);
+        if response.as_ref().is_ok_and(|r| matches!(r.status().as_u16(), 404 | 405)) {
+            return Err(Error::Server("the server needs an update before it can erase a vault".into()));
+        }
+        read(response)?.map(|_| ()).ok_or_else(unexpected)
+    }
+
     /// Returns the new revision, or `None` if another device saved first.
-    pub fn upload(&self, base: u64, vault: &str) -> Result<Option<u64>, Error> {
+    /// `fresh` is for a device that has never synced this account: the server
+    /// takes no other upload onto an erased vault.
+    pub fn upload(&self, base: u64, vault: &str, fresh: bool) -> Result<Option<u64>, Error> {
         #[derive(Deserialize)]
         struct Saved {
             revision: u64,
         }
-        let body = serde_json::json!({ "base": base, "vault": vault }).to_string();
+        let mut body = serde_json::json!({ "base": base, "vault": vault });
+        if fresh {
+            body["fresh"] = true.into();
+        }
+        let body = body.to_string();
         let response = self
             .agent
             .put(format!("{}/v1/vault", self.base))
@@ -212,6 +233,7 @@ pub(crate) fn read(response: Result<ureq::http::Response<ureq::Body>, ureq::Erro
         503 => Err(Error::Server("the server cannot reach its sign-in provider; try again".into())),
         404 => Err(Error::NotFound),
         409 => Ok(None),
+        410 => Err(Error::Erased),
         422 => Err(Error::NoEmail),
         408 => Err(Error::Server("the server gave up waiting; check the connection and try again".into())),
         413 => Err(Error::Server("the vault is too large for the server".into())),
