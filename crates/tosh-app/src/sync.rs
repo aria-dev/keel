@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::State;
 use tosh_core::Root;
 use tosh_ssh::Zeroizing;
-use tosh_sync::{Activity, Credential, Error, Member, Outcome, Person, Session, Status};
+use tosh_sync::{Activity, Credential, Error, Member, Outcome, Session, Status};
 
 use crate::AppState;
 use crate::vault::text;
@@ -207,27 +207,6 @@ pub(crate) async fn sync_restore(
     .map_err(text)?;
     *crate::vault::slot(&state) = Some(vault);
     Ok(())
-}
-
-#[tauri::command]
-pub(crate) async fn share_find(state: State<'_, AppState>, email: String) -> Reply<Person> {
-    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::find_person(&vault, &path, &email))
-        .await?
-        .map_err(text)
-}
-
-#[tauri::command]
-pub(crate) async fn share_add(
-    state: State<'_, AppState>,
-    kind: Root,
-    root: String,
-    person: Person,
-) -> Reply<()> {
-    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::share(&vault, &path, kind, &root, &person))
-        .await?
-        .map_err(text)
 }
 
 /// Makes a one-time code to send someone outside Tosh.

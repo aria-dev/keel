@@ -33,7 +33,8 @@
   let tree = $state({ projects: [], folders: [], hosts: [], keys: [], snippets: [] });
   let projectId = $state('');
   let folderId = $state(null);
-  let view = $state('hosts'); // 'hosts' | 'keys' | 'snippets' | a tab id
+  let sharedFolderId = $state(null);
+  let view = $state('hosts'); // 'hosts' | 'shared' | 'keys' | 'snippets' | a tab id
   let tabs = $state([]);
   let editing = $state(null);
   let editingGroup = $state(null);
@@ -51,10 +52,19 @@
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
+  // What others share with us is kept in a project of its own, shown apart
+  // from the user's projects so that it is there whichever one is open.
+  const RECEIVED = 'Shared with me';
+  const projects = $derived(tree.projects.filter((p) => p.name !== RECEIVED));
+  const sharedId = $derived(tree.projects.find((p) => p.name === RECEIVED)?.id ?? '');
+  const openProject = $derived(view === 'shared' ? sharedId : projectId);
+  const foldersIn = (id) => tree.folders.filter((f) => f.project_id === id);
+
   async function refresh() {
     tree = await api.tree();
-    if (!tree.projects.some((p) => p.id === projectId)) projectId = tree.projects[0]?.id ?? '';
+    if (!projects.some((p) => p.id === projectId)) projectId = projects[0]?.id ?? '';
     if (!tree.folders.some((f) => f.id === folderId)) folderId = null;
+    if (!tree.folders.some((f) => f.id === sharedFolderId)) sharedFolderId = null;
   }
   // Called after every change made here.
   async function reload() {
@@ -213,7 +223,8 @@
     {#if !inTerminal}
       <Sidebar
         bind:this={sidebar}
-        {tree}
+        {projects}
+        showShared={!!(sync.status?.account || sharedId)}
         bind:projectId
         {collapsed}
         {view}
@@ -235,6 +246,8 @@
         <Snippets bind:this={snippets} snippets={tree.snippets} onchanged={reload} />
       {:else if view === 'hosts'}
         <Hosts bind:this={hosts} {tree} {projectId} bind:folderId onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
+      {:else if view === 'shared'}
+        <Hosts shared {tree} projectId={sharedId} bind:folderId={sharedFolderId} onopen={open} onedit={(h) => (editing = h)} onshare={(item) => (sharing = item)} oneditgroup={(g) => (editingGroup = g)} onchanged={reload} />
       {/if}
 
       <!-- Terminals stay mounted so their sessions and scrollback survive switching views. -->
@@ -256,7 +269,7 @@
 {#if editingGroup}
   <GroupForm
     group={editingGroup}
-    folders={tree.folders.filter((f) => f.project_id === projectId)}
+    folders={foldersIn(editingGroup.project_id)}
     keys={tree.keys}
     shares={tree.shares}
     onclose={() => (editingGroup = null)}
@@ -268,14 +281,13 @@
   <ShareDrawer
     item={sharing}
     share={tree.shares.find((s) => s.root === sharing.id)}
-    fingerprint={tree.fingerprint}
     onclose={() => (sharing = null)}
     onchanged={refresh}
   />
 {/if}
 
 {#if redeeming}
-  <InviteDrawer onclose={() => (redeeming = false)} onchanged={refresh} />
+  <InviteDrawer onclose={() => (redeeming = false)} onadded={async () => { await refresh(); view = 'shared'; }} />
 {/if}
 
 {#if reviewing}
@@ -285,8 +297,8 @@
 {#if editing}
   <HostForm
     host={editing}
-    {projectId}
-    folders={tree.folders.filter((f) => f.project_id === projectId)}
+    projectId={editing.project_id ?? openProject}
+    folders={foldersIn(editing.project_id ?? openProject)}
     keys={tree.keys}
     shares={tree.shares}
     onclose={() => (editing = null)}

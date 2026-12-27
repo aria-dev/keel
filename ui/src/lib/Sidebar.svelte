@@ -11,6 +11,7 @@
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Server from '@lucide/svelte/icons/server';
   import Trash from '@lucide/svelte/icons/trash-2';
+  import Users from '@lucide/svelte/icons/users';
   import { api } from './api.js';
   import { colour } from './colour.js';
   import { ask, confirm } from './dialog.svelte.js';
@@ -18,9 +19,9 @@
   import { setAutoLock, settings } from './settings.svelte.js';
   import { sync } from './sync.svelte.js';
 
-  let { tree, projectId = $bindable(), collapsed, view, ontoggle, onview, onproject, onchanged, onlock, onsignout } = $props();
+  let { projects, showShared, projectId = $bindable(), collapsed, view, ontoggle, onview, onproject, onchanged, onlock, onsignout } = $props();
 
-  const project = $derived(tree.projects.find((p) => p.id === projectId));
+  const project = $derived(projects.find((p) => p.id === projectId));
 
   let error = $state('');
 
@@ -73,7 +74,7 @@
     {:else}
       <span class="badge" style:background={colour(projectId || 'none')}>{project?.name[0]?.toUpperCase() ?? '?'}</span>
       <select bind:value={projectId} onchange={onproject} aria-label="Project">
-        {#each tree.projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+        {#each projects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
       </select>
     {/if}
   </div>
@@ -93,6 +94,11 @@
     <button class={['item', { on: view === 'hosts' }]} title="Hosts" onclick={() => onview('hosts')}>
       <Server size={17} />{#if !collapsed}Hosts{/if}
     </button>
+    {#if showShared}
+      <button class={['item', { on: view === 'shared' }]} title="Shared with you" onclick={() => onview('shared')}>
+        <Users size={17} />{#if !collapsed}Shared{/if}
+      </button>
+    {/if}
     <button class={['item', { on: view === 'keys' }]} title="Keys" onclick={() => onview('keys')}>
       <KeyRound size={17} />{#if !collapsed}Keys{/if}
     </button>

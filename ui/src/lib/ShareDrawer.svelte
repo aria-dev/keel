@@ -5,10 +5,9 @@
   import Drawer from './Drawer.svelte';
 
   // `share` is this item's existing share, if it has one.
-  let { item, share, fingerprint, onclose, onchanged } = $props();
+  let { item, share, onclose, onchanged } = $props();
 
   let email = $state('');
-  let person = $state(null);
   let members = $state([]);
   let waiting = $state([]);
   let code = $state('');
@@ -18,7 +17,7 @@
 
   const theirs = $derived(share && !share.mine);
   const what = $derived(item.kind === 'folder' ? 'group' : 'host');
-  const action = $derived(theirs || code ? null : !person ? 'Find' : person.verified ? 'Share' : 'Create invite code');
+  const action = $derived(theirs || code ? null : 'Create invite code');
 
   async function run(work) {
     if (busy) return;
@@ -41,21 +40,10 @@
 
   const submit = () =>
     run(async () => {
-      if (!person) {
-        const asked = email;
-        const found = await api.shareFind(asked);
-        // The field may have changed meanwhile, and must match who is shared with.
-        if (email === asked) person = found;
-        code = '';
-        return;
-      }
-      if (!person.verified) {
-        await createCode();
-        return;
-      }
-      await changing(() => api.shareAdd(item.kind, item.id, person));
-      person = null;
-      email = '';
+      await changing(async () => {
+        code = await api.shareInvite(item.kind, item.id, email);
+        copied = false;
+      });
     });
 
   /** Refreshes even after a failure, which can leave a change half made. */
@@ -74,15 +62,6 @@
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
 
-  async function createCode() {
-    code = await api.shareInvite(item.kind, item.id, person);
-    copied = false;
-    await load();
-  }
-
-  /** For when they are asked for one, though we hold their keys already. */
-  const newCode = () => run(createCode);
-
   async function copy() {
     await navigator.clipboard.writeText(code);
     copied = true;
@@ -90,9 +69,8 @@
 
   async function cancel(pending) {
     await run(async () => {
-      await api.shareCodeCancel(pending.id);
       code = '';
-      await load();
+      await changing(() => api.shareCodeCancel(pending.id));
     });
   }
 
@@ -137,30 +115,17 @@
 
     <label>
       Email
-      <input type="email" required bind:value={email} oninput={() => { person = null; code = ''; }} spellcheck="false" />
+      <input type="email" required bind:value={email} oninput={() => (code = '')} spellcheck="false" />
     </label>
-
-    {#if person}
-      <div class="person">
-        <strong>{person.name}</strong>
-        <span class="muted">{person.email}</span>
-        {#if person.verified}
-          <span class="muted">Confirmed with an invite code.</span>
-          <button type="button" disabled={busy} onclick={newCode}>Send a new code instead</button>
-        {:else if person.changed}
-          <span class="error">Their key has changed since you confirmed it. Make sure it is really them, then send a new code.</span>
-        {:else}
-          <span class="muted">Not confirmed yet. Create a code and send it to them yourself, outside Tosh.</span>
-        {/if}
-      </div>
-    {/if}
 
     {#if code}
       <label>Invite code
-        <textarea readonly rows="4" value={code} onfocus={(e) => e.target.select()}></textarea>
+        <input class="code" readonly value={code} onfocus={(e) => e.target.select()} />
       </label>
-      <button type="button" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
-      <p class="muted">Works once, for 7 days, and only for them. They click the key button at the top right and paste it; the {what} is then shared with them.</p>
+      <button type="button" class="primary" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
+      <p class="muted">
+        Send it to them yourself, outside Tosh. It works once, for 7 days, and only for {email}. They enter it with the key button at the top right, and the {what} opens for them.
+      </p>
     {/if}
 
     {#if waiting.length}
@@ -185,13 +150,11 @@
     {#if share}<button type="button" disabled={busy} onclick={leave}>Stop sharing</button>{/if}
   {/if}
 
-  {#if fingerprint}<p class="muted">Your fingerprint: <code>{fingerprint}</code></p>{/if}
 </Drawer>
 
 <style>
-  .person, .member > span { display: flex; flex-direction: column; min-width: 0; }
-  .person { gap: 4px; }
+  .member > span { display: flex; flex-direction: column; min-width: 0; }
   .member { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   p { margin: 0; }
-  textarea { resize: vertical; overflow-wrap: anywhere; font-family: var(--mono, monospace); font-size: 12px; }
+  .code { font-family: var(--mono, monospace); font-size: 13px; text-align: center; }
 </style>
