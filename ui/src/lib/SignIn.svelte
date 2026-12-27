@@ -39,7 +39,7 @@
 {#if account}
   <p class="muted">Signed in as <strong>{account}</strong></p>
 {:else if waiting}
-  <p class="muted">Finish signing in in the window that opened…</p>
+  <p class="muted">Finish signing in, then come back here…</p>
   <button type="button" onclick={api.syncSignInCancel}>Cancel</button>
 {:else}
   <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in</button>
