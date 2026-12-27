@@ -18,7 +18,7 @@
 
   const theirs = $derived(share && !share.mine);
   const what = $derived(item.kind === 'folder' ? 'group' : 'host');
-  const action = $derived(theirs ? null : !person ? 'Find' : person.verified ? 'Share' : 'Create invite code');
+  const action = $derived(theirs || code ? null : !person ? 'Find' : person.verified ? 'Share' : 'Create invite code');
 
   async function run(work) {
     if (busy) return;
@@ -160,7 +160,7 @@
         <textarea readonly rows="4" value={code} onfocus={(e) => e.target.select()}></textarea>
       </label>
       <button type="button" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
-      <p class="muted">Works once, for 7 days, and only for them. They enter it under Sync; the {what} is then shared with them.</p>
+      <p class="muted">Works once, for 7 days, and only for them. They click the key button at the top right and paste it; the {what} is then shared with them.</p>
     {/if}
 
     {#if waiting.length}

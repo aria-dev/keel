@@ -14,9 +14,6 @@
   let needsPassword = $state(false);
   let error = $state('');
   let busy = $state(false);
-  let code = $state('');
-  let confirmed = $state('');
-  let entering = $state(false);
 
   async function connect(event) {
     event.preventDefault();
@@ -36,22 +33,6 @@
       // Settings are saved even if the first upload failed.
       await loadStatus();
       busy = false;
-    }
-  }
-
-  async function redeem(event) {
-    event.preventDefault();
-    error = confirmed = '';
-    entering = true;
-    try {
-      confirmed = await api.shareRedeem(code);
-      code = '';
-    } catch (e) {
-      error = String(e);
-    } finally {
-      await syncNow();
-      await onchanged();
-      entering = false;
     }
   }
 
@@ -99,15 +80,6 @@
       {/if}
       <button onclick={disconnect}>Disconnect</button>
     </div>
-    {#if sync.status.account}
-      <form onsubmit={redeem}>
-        <label>Invite code from someone sharing with you
-          <input bind:value={code} required spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="tosh1.…" />
-        </label>
-        <button disabled={entering}>{entering ? 'Checking…' : 'Confirm sender'}</button>
-        {#if confirmed}<p class="muted">{confirmed} is confirmed. What they share appears under "Shared with you" once their Tosh has synced.</p>{/if}
-      </form>
-    {/if}
   {:else}
     <p class="muted">Keep your hosts, keys and snippets the same on every device. The server cannot read them.</p>
     {#if sync.error}

@@ -14,7 +14,9 @@
   import GroupForm from './GroupForm.svelte';
   import HostForm from './HostForm.svelte';
   import Hosts from './Hosts.svelte';
+  import InviteDrawer from './InviteDrawer.svelte';
   import Invites from './Invites.svelte';
+  import KeyRound from '@lucide/svelte/icons/key-round';
   import ShareDrawer from './ShareDrawer.svelte';
   import Keys from './Keys.svelte';
   import { closeMenu, contextMenu } from './menu.svelte.js';
@@ -45,6 +47,7 @@
   // New shares to accept, and address changes to agree to.
   const waiting = $derived(sync.pending.length + (tree?.shares ?? []).reduce((n, s) => n + s.withheld.length, 0));
   let reviewing = $state(false);
+  let redeeming = $state(false);
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
 
@@ -199,6 +202,11 @@
         <Braces size={15} />Snippets
       </button>
     {/if}
+    {#if sync.status?.account}
+      <button class="tab home invite-code" title="Enter an invite code" aria-label="Enter an invite code" onclick={() => (redeeming = true)}>
+        <KeyRound size={15} />
+      </button>
+    {/if}
   </header>
 
   <div class="layout">
@@ -266,6 +274,10 @@
   />
 {/if}
 
+{#if redeeming}
+  <InviteDrawer onclose={() => (redeeming = false)} onchanged={refresh} />
+{/if}
+
 {#if reviewing}
   <Invites shares={tree.shares} onclose={() => (reviewing = false)} onchanged={refresh} />
 {/if}
@@ -290,7 +302,8 @@
   .tab .name { background: none; padding: 6px 6px 6px 12px; }
   .tab .ghost { margin-right: 4px; padding: 3px; }
   .home { background: none; padding: 6px 14px; }
-  .snippets { margin-left: auto; }
+  .snippets, .invite-code { margin-left: auto; }
+  .snippets + .invite-code { margin-left: 0; }
   .invites { gap: 6px; color: var(--text); }
   .state { display: flex; color: #f5b83d; }
   .state.open { color: var(--accent); }

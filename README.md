@@ -59,7 +59,7 @@ on your devices until you choose **Reset to shared**. When the owner changes an 
 adds a host, your password or key is not sent there until you allow it.
 
 Before the first share, the owner creates an **invite code** and sends it outside Tosh, such as by chat.
-The other person enters it under **Sync**. It confirms both sides' keys, works once and lasts 7 days.
+The other person clicks the key button at the top right and pastes it. It confirms both sides' keys, works once and lasts 7 days.
 The owner's changes are then signed, so the sync server cannot forge them or put back older ones. If
 someone's key changes, Tosh stops taking their updates until a new code. The sync server must be at
 least as new as the app.

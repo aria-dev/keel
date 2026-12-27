@@ -244,7 +244,7 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
 /// The owner's keys, which a code must have confirmed.
 fn trusted(slot: &Slot, owner: &str) -> Result<Contact, Error> {
     let contact = data(slot)?.contact(owner).cloned();
-    contact.ok_or_else(|| refusal(format!("ask {owner} for an invite code, and enter it under Sync")))
+    contact.ok_or_else(|| refusal(format!("ask {owner} for an invite code, and enter it with the key button at the top right")))
 }
 
 /// Opens a share this vault has not accepted, with the revision read.
