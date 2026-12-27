@@ -5,7 +5,7 @@
 //! between members; the key reaches each of them sealed to their public key,
 //! so the server can read neither.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
@@ -25,12 +25,31 @@ pub struct Identity {
     /// Added later, so an older identity has none until it is next used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signing: Option<String>,
+    /// What this person signs in to servers shared with them with. Kept here so
+    /// that all their devices use the one the owner was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh: Option<SshPair>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct SshPair {
+    /// OpenSSH format.
+    private_key: String,
+    /// `ssh-ed25519 <base64>`, without a comment.
+    public_key: String,
+}
+
+impl Zeroize for SshPair {
+    fn zeroize(&mut self) {
+        self.private_key.zeroize();
+    }
 }
 
 impl Zeroize for Identity {
     fn zeroize(&mut self) {
         self.secret.zeroize();
         self.signing.zeroize();
+        self.ssh.zeroize();
     }
 }
 
@@ -72,6 +91,13 @@ pub struct Link {
     /// is refused, so the server cannot put back what was replaced.
     #[serde(default)]
     pub version: u64,
+    /// The public key of ours last sent to this share's owner.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sent_key: String,
+    /// For our own share, the accounts we let in. A key is taken only from
+    /// these, whoever the server says is a member.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub members: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +132,7 @@ impl Identity {
         Self {
             secret: random(),
             signing: Some(random()),
+            ssh: None,
         }
     }
 
@@ -113,10 +140,33 @@ impl Identity {
         self.signing.as_deref()
     }
 
-    /// The signing key `other` has for this same identity, if we have none.
-    pub(crate) fn take_signing(&mut self, other: &Self) {
-        if self.signing.is_none() && self.secret == other.secret {
+    /// The keys `other` has for this same identity and we lack.
+    pub(crate) fn take_missing(&mut self, other: &Self) {
+        if self.secret != other.secret {
+            return;
+        }
+        if self.signing.is_none() {
             self.signing.clone_from(&other.signing);
+        }
+        if self.ssh.is_none() {
+            self.ssh.clone_from(&other.ssh);
+        }
+    }
+
+    pub fn ssh_private(&self) -> Option<&str> {
+        self.ssh.as_ref().map(|s| s.private_key.as_str())
+    }
+
+    pub fn ssh_public(&self) -> Option<&str> {
+        self.ssh.as_ref().map(|s| s.public_key.as_str())
+    }
+
+    /// Gives this identity its SSH key, if it has none. Any comment on the
+    /// public half is dropped.
+    pub fn set_ssh(&mut self, private_key: String, public_key: &str) {
+        if self.ssh.is_none() {
+            let public_key = public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            self.ssh = Some(SshPair { private_key, public_key });
         }
     }
 
@@ -171,6 +221,8 @@ impl Link {
             base: None,
             trusted: BTreeMap::new(),
             version: 0,
+            sent_key: String::new(),
+            members: BTreeSet::new(),
         }
     }
 
@@ -200,6 +252,8 @@ impl Link {
             base: None,
             trusted: BTreeMap::new(),
             version: 0,
+            sent_key: String::new(),
+            members: BTreeSet::new(),
         };
         let (version, mut contents) = link.open(signer, doc)?;
         link.version = version;
@@ -333,7 +387,7 @@ impl Data {
     /// groups add to it: a member's own defaults and secrets stay theirs.
     pub fn extract(&self, link: &Link) -> Data {
         let mut part = Data {
-            schema: crate::SCHEMA,
+            schema: crate::model::SHARED_SCHEMA,
             ..Default::default()
         };
         match link.kind {
@@ -928,8 +982,12 @@ mod tests {
             Identity {
                 secret: "s".into(),
                 signing: Some("g".into()),
+                ssh: Some(SshPair {
+                    private_key: "h".into(),
+                    public_key: "p".into(),
+                }),
             },
-            r#"{"secret":"s","signing":"g"}"#,
+            r#"{"secret":"s","signing":"g","ssh":{"private_key":"h","public_key":"p"}}"#,
             r#"{"secret":""}"#,
         );
         let mut link = Link::new("i".into(), Root::Host, "r".into(), "o".into());

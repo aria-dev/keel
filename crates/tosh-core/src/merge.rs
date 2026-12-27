@@ -40,6 +40,14 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
     for link in &mut data.shares {
         let seen = ours.shares.iter().chain(&theirs.shares).filter(|l| l.id == link.id);
         link.version = seen.map(|l| l.version).fold(link.version, u64::max);
+        // Added on either side counts; removed on either side stays removed.
+        let members = |data: &Data| data.shares.iter().find(|l| l.id == link.id).map(|l| l.members.clone()).unwrap_or_default();
+        let (before, a, b) = (members(base), members(ours), members(theirs));
+        link.members = a
+            .union(&b)
+            .filter(|m| !before.contains(*m) || (a.contains(*m) && b.contains(*m)))
+            .cloned()
+            .collect();
     }
     keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);
@@ -53,7 +61,7 @@ fn identity(ours: &Data, theirs: &Data) -> Option<Identity> {
         return ours.identity.clone();
     };
     if let Some(ours) = &ours.identity {
-        chosen.take_signing(ours);
+        chosen.take_missing(ours);
     }
     Some(chosen)
 }
@@ -273,6 +281,31 @@ mod tests {
         assert!(other.ensure_signing());
         let merged = merge(&data(&old), &data(&new), &data(&other)).data.identity.unwrap();
         assert!(merged == other);
+    }
+
+    #[test]
+    fn who_was_let_in_merges_from_both_devices() {
+        let data = |members: &[&str]| {
+            let mut link = crate::Link::new("s".into(), crate::Root::Folder, "g".into(), String::new());
+            link.members = members.iter().map(|m| m.to_string()).collect();
+            Data {
+                shares: vec![link],
+                ..Default::default()
+            }
+        };
+        let base = data(&["kept", "removed"]);
+        let mut ours = data(&["kept", "added-here"]);
+        let theirs = data(&["kept", "removed", "added-there"]);
+        // The same link on every side, so that only the members differ.
+        for side in [&base, &theirs] {
+            let key = side.shares[0].clone();
+            let members = std::mem::take(&mut ours.shares[0].members);
+            ours.shares[0] = key;
+            ours.shares[0].members = members;
+        }
+        let merged = merge(&base, &ours, &theirs).data.shares[0].members.clone();
+        let merged: Vec<_> = merged.iter().map(String::as_str).collect();
+        assert_eq!(merged, ["added-here", "added-there", "kept"]);
     }
 
     #[test]

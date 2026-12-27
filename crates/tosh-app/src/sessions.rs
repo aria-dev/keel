@@ -203,6 +203,13 @@ pub(crate) async fn ssh_connect(
         let settings = data.effective(host);
         let credential = match &settings.auth {
             Auth::Inherit | Auth::Auto => Credential::Auto {
+                // Our key for servers shared with us. Offering it gives an
+                // address nothing to reuse, so a changed one is not held back.
+                own_key: data
+                    .is_received(&host.id)
+                    .then(|| data.identity.as_ref().and_then(|i| i.ssh_private()))
+                    .flatten()
+                    .map(|key| key.to_string().into()),
                 identity_files: Vec::new(),
                 use_agent: true,
             },
@@ -306,6 +313,7 @@ fn apply_ssh_config(mut target: Target, port_set: bool) -> Result<Target, String
     if let Credential::Auto {
         identity_files,
         use_agent,
+        ..
     } = &mut target.credential
     {
         *identity_files = config.identity_files;

@@ -5,7 +5,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{Code, Contact, Error, Identity, Link, Result, crypto};
 
 /// Version of the vault contents written by this build.
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
+/// What a share's contents are written as. Unchanged since 4, so that members
+/// need not update when only the owner's vault has.
+pub(crate) const SHARED_SCHEMA: u32 = 4;
 
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
