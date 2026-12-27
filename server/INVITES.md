@@ -32,5 +32,10 @@ stored and returned as sent.
 - Deleting a share removes its invites. Removing a member removes that share's invites for their email.
 - Limits: parcel 4 KiB, proof 1 KiB, ssh_key 2 KiB (`413`); 50 open invites per owner (`507`);
   the existing members-per-share limit applies at redeem (`507`).
+- The owner redeeming their own invite gets `403`, and the invite is kept: it would replace the key
+  they read the share with.
+- Redeem without a published profile: `404`.
+- An empty `parcel`, `proof` or `ssh_key`: `400`.
+- `PUT /v1/shares/{id}/members/{account}` keeps a member's `ssh_key` and `proof`.
 - `PUT /v1/me` keeps returning `{account, email}`.
 - Apps already released must keep working: no other change to existing routes.
