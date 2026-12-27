@@ -125,8 +125,10 @@ pub(crate) struct Tree {
 struct SharedAccess {
     public_key: String,
     fingerprint: String,
-    /// The hosts that are signed in to with it unless we choose otherwise.
+    /// The hosts that are signed in to with it unless we choose otherwise, and
+    /// the shared groups they arrived in.
     hosts: Vec<String>,
+    groups: Vec<String>,
 }
 
 /// A share without its key.
@@ -278,7 +280,9 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
                 .and_then(|i| i.ssh_public())
                 .and_then(|public| {
                     let hosts: Vec<String> = data.hosts.iter().filter(|h| data.is_received(&h.id)).map(|h| h.id.clone()).collect();
+                    let groups = data.folders.iter().filter(|f| data.is_received(&f.id)).map(|f| f.id.clone()).collect();
                     Some(SharedAccess {
+                        groups,
                         fingerprint: tosh_ssh::fingerprint_of(public)?,
                         public_key: public.to_string(),
                         hosts,

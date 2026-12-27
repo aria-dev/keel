@@ -268,6 +268,7 @@
 
 {#if editingGroup}
   <GroupForm
+    sharedAccess={tree.shared_access}
     group={editingGroup}
     folders={foldersIn(editingGroup.project_id)}
     keys={tree.keys}
