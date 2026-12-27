@@ -37,6 +37,19 @@ async fn only_an_unaltered_link_downloads_the_published_file() {
     assert_eq!(call(&app, "GET", &later).await.0, StatusCode::FORBIDDEN);
     let other = url.replace("Tosh.dmg", "release.json");
     assert_eq!(call(&app, "GET", &other).await.0, StatusCode::FORBIDDEN);
+    // Windows has a manifest of its own, and does not disturb the Mac's.
+    let windows = "/api/release?platform=windows";
+    assert!(call(&app, "GET", windows).await.1.contains("\"available\":false"));
+    std::fs::write(dir.join("releases/setup.exe"), "windows app").unwrap();
+    let manifest = r#"{"version":"1.0","file":"setup.exe"}"#;
+    std::fs::write(dir.join("releases/release-windows.json"), manifest).unwrap();
+    assert!(call(&app, "GET", windows).await.1.contains("\"size\":11"));
+    let body = call(&app, "POST", "/api/download-link?platform=windows").await.1;
+    let url = body.split("\"url\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert_eq!(call(&app, "GET", &url).await, (StatusCode::OK, "windows app".into()));
+    assert!(call(&app, "GET", "/api/release").await.1.contains("\"size\":7"));
+    assert_eq!(call(&app, "GET", "/api/release?platform=linux").await.0, StatusCode::BAD_REQUEST);
+
     // Nothing outside the site folder is served as a page.
     assert_ne!(call(&app, "GET", "/%2e%2e/other.dmg").await.1, "private");
 

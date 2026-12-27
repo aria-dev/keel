@@ -211,9 +211,9 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 .status { color: var(--muted); font-size: 0.92rem; }
 .status:empty { display: none; }
 .status.error { color: #ff9b9b; }
-#release { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: min(620px, 100%); }
-#release div { background: #0d0f1cb3; border-radius: 12px; padding: 10px 14px; border: 1px solid #ffffff14; min-width: 0; }
-#release .wide { grid-column: 1 / -1; }
+#release, #windows-release { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: min(620px, 100%); }
+#release div, #windows-release div { background: #0d0f1cb3; border-radius: 12px; padding: 10px 14px; border: 1px solid #ffffff14; min-width: 0; }
+#release .wide, #windows-release .wide { grid-column: 1 / -1; }
 dt { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
 dd { overflow-wrap: anywhere; user-select: all; }
 .notice { width: min(620px, 100%); text-align: left; border-left: 3px solid #f5c04d; background: #f5c04d14; border-radius: 0 12px 12px 0; padding: 14px 18px; font-size: 0.93rem; }
@@ -252,7 +252,7 @@ footer button { font: inherit; font-size: 0.88rem; color: var(--muted); backgrou
   .term pre { font-size: 11.5px; padding: 14px; min-height: 320px; }
 }
 @media (max-width: 480px) {
-  #release { grid-template-columns: 1fr; }
+  #release, #windows-release { grid-template-columns: 1fr; }
   .stores, .btn.big { width: 100%; }
 }
 
