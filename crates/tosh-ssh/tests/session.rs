@@ -214,8 +214,8 @@ struct Keyed(String);
 impl server::Handler for Keyed {
     type Error = russh::Error;
 
-    async fn auth_publickey(&mut self, _: &str, key: &russh::keys::PublicKey) -> Result<Auth, Self::Error> {
-        Ok(if key.to_openssh().is_ok_and(|k| k.starts_with(&self.0)) {
+    async fn auth_publickey(&mut self, _: &str, offered: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        Ok(if offered.public_key.to_openssh().is_ok_and(|k| k.starts_with(&self.0)) {
             Auth::Accept
         } else {
             Auth::reject()
