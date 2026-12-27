@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 const HISTORY: u64 = 20;
 /// Disk for one vault's versions. Fewer than `HISTORY` are kept of a large one.
 const VAULT_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// How many vaults set aside by a reset are kept for one account.
+const RESET_COPIES: usize = 5;
 const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const ACCOUNT: &str = "oidc-";
 
@@ -203,6 +205,53 @@ impl Store {
             eprintln!("could not trim vault history: {e}");
         }
         Ok(Some(next.revision))
+    }
+
+    /// Leaves the account without a vault, one revision on. The revision alone
+    /// stops no device, which could download it and upload its old vault on
+    /// top, so uploads must also check `was_reset`. The vault is set aside in
+    /// `reset-vaults/`, which uploads and history trimming never touch. Says
+    /// whether there was a vault. Callers must not run this and a save at once.
+    pub(crate) fn reset_vault(&self, user: &str) -> io::Result<bool> {
+        let current = self.load(user)?;
+        if current.vault.is_none() {
+            return Ok(false);
+        }
+        let dir = self.dir(user);
+        let aside = dir.join("reset-vaults");
+        keep_copy(&dir.join("vault.json"), &aside, current.revision)?;
+        let mut copies = versions(&aside)?;
+        copies.sort();
+        let extra = copies.len().saturating_sub(RESET_COPIES);
+        for (_, path) in copies.into_iter().take(extra) {
+            fs::remove_file(path)?;
+        }
+        let next = Stored {
+            revision: current.revision + 1,
+            vault: None,
+        };
+        let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
+        save_version(&dir, "vault.json", next.revision, &bytes)?;
+        Ok(true)
+    }
+
+    /// Whether the account was reset and has had no vault since.
+    pub(crate) fn was_reset(&self, user: &str) -> io::Result<bool> {
+        let path = self.dir(user).join("vault.json");
+        // Only an empty vault is this small, so a full one is not read.
+        if !size_of(&path)?.is_some_and(|(size, _)| size <= 64) {
+            return Ok(false);
+        }
+        let stored: Option<Stored> = read_json(&path)?;
+        Ok(stored.is_some_and(|s| s.revision > 0 && s.vault.is_none()))
+    }
+
+    /// Says whether there was one.
+    pub(crate) fn delete_profile(&self, account: &str) -> io::Result<bool> {
+        let path = self.dir(account).join("profile.json");
+        let had = path.try_exists()?;
+        remove_if_there(&path)?;
+        Ok(had)
     }
 
     pub(crate) fn profile(&self, account: &str) -> io::Result<Option<Profile>> {
@@ -440,17 +489,8 @@ impl Store {
         let Some(revision) = self.document_revision(id)? else {
             return Ok(());
         };
-        let document = self.share_dir(id).join("doc.json");
-        let history = self.share_dir(id).join("history");
-        private_dir(&history)?;
-        let version = history.join(format!("{revision}.json"));
-        // A link takes no space, and documents are replaced, never changed.
-        match fs::hard_link(&document, &version) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            // Not every file system has links.
-            Err(_) => replace(&version, &fs::read(document)?),
-        }
+        let dir = self.share_dir(id);
+        keep_copy(&dir.join("doc.json"), &dir.join("history"), revision)
     }
 
     fn share_dir(&self, id: &str) -> PathBuf {
@@ -572,6 +612,19 @@ fn versions(history: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
         }
     }
     Ok(found)
+}
+
+/// Puts `file` in `folder` as `revision`, if that is not there already.
+fn keep_copy(file: &Path, folder: &Path, revision: u64) -> io::Result<()> {
+    private_dir(folder)?;
+    let copy = folder.join(format!("{revision}.json"));
+    // A link takes no space, and these files are replaced, never changed.
+    match fs::hard_link(file, &copy) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        // Not every file system has links.
+        Err(_) => replace(&copy, &fs::read(file)?),
+    }
 }
 
 /// Writes `file` in `dir` and keeps a copy among the last versions in `history/`.
@@ -794,6 +847,24 @@ mod tests {
         trim_history(&history, 5, 10).unwrap();
         assert_eq!(kept(), [5]);
         assert_eq!(store.load("me").unwrap().revision, 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_newest_vaults_set_aside_are_kept() {
+        let (dir, store) = scratch("reset");
+        for round in 0..7 {
+            store.save("me", 2 * round, "x".into()).unwrap().unwrap();
+            store.reset_vault("me").unwrap();
+        }
+        let mut kept: Vec<u64> = versions(&dir.join("users/me/reset-vaults"))
+            .unwrap()
+            .into_iter()
+            .map(|(revision, _)| revision)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [5, 7, 9, 11, 13]);
+        assert_eq!(store.load("me").unwrap().revision, 14);
         fs::remove_dir_all(dir).unwrap();
     }
 

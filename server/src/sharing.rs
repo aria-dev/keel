@@ -391,9 +391,7 @@ async fn upload(
 async fn remove(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<StatusCode> {
     let _writing = app.writes.lock().await;
     owned_by(&app, &id, &me)?;
-    // First: a share with no invites is better than invites with no share.
-    drop_invites(&app, &id, |_| true)?;
-    app.store.delete_share(&id).map_err(internal)?;
+    delete_share(&app, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -484,6 +482,37 @@ async fn remove_member(
     drop_invites(&app, &id, |i| i.email.to_lowercase() == email)?;
     app.store.save_share(&id, &share).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the shares `account` owns and takes it out of everyone else's, along
+/// with invites that would let it back in. `email` is where it can be invited
+/// now. Says whether there was any share to leave. Callers must hold the write
+/// lock. Safe to run again after a failure.
+pub(crate) fn leave_all(app: &App, account: &str, email: Option<&str>) -> Reply<bool> {
+    let mut left = false;
+    let email = email.map(str::to_lowercase);
+    for (id, mut share) in app.store.shares().map_err(internal)? {
+        if share.owner == account {
+            delete_share(app, &id)?;
+            left = true;
+        } else if let Some(gone) = share.members.remove(account) {
+            let was = gone.email.to_lowercase();
+            // First, as in `remove_member`.
+            drop_invites(app, &id, |i| {
+                let to = i.email.to_lowercase();
+                to == was || email.as_ref() == Some(&to)
+            })?;
+            app.store.save_share(&id, &share).map_err(internal)?;
+            left = true;
+        }
+    }
+    Ok(left)
+}
+
+fn delete_share(app: &App, id: &str) -> Reply<()> {
+    // First: a share with no invites is better than invites with no share.
+    drop_invites(app, id, |_| true)?;
+    app.store.delete_share(id).map_err(internal)
 }
 
 /// Refuses a document its owner has no space left for.

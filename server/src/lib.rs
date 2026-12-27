@@ -108,6 +108,14 @@ struct SignedIn {
     email_verified: bool,
 }
 
+impl FromRequestParts<Arc<App>> for Caller {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
+        caller(parts, app).await
+    }
+}
+
 impl App {
     fn requires_verified_email(&self) -> bool {
         self.oidc.as_ref().is_some_and(Oidc::requires_verified_email)
@@ -161,6 +169,9 @@ async fn signed_in(app: &App, oidc: &Oidc, token: &str) -> Result<SignedIn, Stat
 struct Upload {
     base: u64,
     vault: String,
+    /// Says a new vault is meant, which is the only kind a reset account takes.
+    #[serde(default)]
+    fresh: bool,
 }
 
 #[derive(Serialize)]
@@ -183,10 +194,44 @@ async fn upload(
     Json(body): Json<Upload>,
 ) -> Result<Json<Saved>, StatusCode> {
     let _writing = app.writes.lock().await;
+    // A device signed in from before the reset would put the old vault back.
+    if !body.fresh && app.store.was_reset(&user).map_err(internal)? {
+        return Err(StatusCode::GONE);
+    }
     let saved = app.store.save(&user, body.base, body.vault).map_err(internal)?;
     saved
         .map(|revision| Json(Saved { revision }))
         .ok_or(StatusCode::CONFLICT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reset {
+    confirm: String,
+}
+
+/// Starts the account again, for someone who can no longer open their vault.
+async fn reset(State(app): State<Arc<App>>, who: Caller, Json(body): Json<Reset>) -> Result<StatusCode, StatusCode> {
+    if body.confirm != "erase" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (user, email) = match who {
+        Caller::Token(id) => (id, None),
+        Caller::SignedIn(account) => {
+            // An address that could not redeem an invite takes none with it.
+            let usable = account.email_verified || !app.requires_verified_email();
+            (account.id, account.email.filter(|_| usable))
+        }
+    };
+    let _writing = app.writes.lock().await;
+    let left = sharing::leave_all(&app, &user, email.as_deref())?;
+    let unpublished = app.store.delete_profile(&user).map_err(internal)?;
+    // Last: an account without a vault has been reset in full.
+    let emptied = app.store.reset_vault(&user).map_err(internal)?;
+    if left || unpublished || emptied {
+        eprintln!("account reset: {user}");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn record(
@@ -231,7 +276,7 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         writes: Mutex::new(()),
     });
     let large = Router::new()
-        .route("/v1/vault", get(download).put(upload))
+        .route("/v1/vault", get(download).put(upload).delete(reset))
         .merge(sharing::document_routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .route_layer(from_fn_with_state(
