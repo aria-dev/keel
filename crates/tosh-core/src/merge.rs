@@ -35,6 +35,7 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
         shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
         contacts: list(&base.contacts, &ours.contacts, &theirs.contacts, |c| c.email.clone(), n),
         codes: list(&base.codes, &ours.codes, &theirs.codes, |c| c.id.clone(), n),
+        grants: list(&base.grants, &ours.grants, &theirs.grants, |g| g.id.clone(), n),
     };
     // Whichever device saw the newer version, an older one is refused from now.
     for link in &mut data.shares {
@@ -48,6 +49,10 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
             .filter(|m| !before.contains(*m) || (a.contains(*m) && b.contains(*m)))
             .cloned()
             .collect();
+    }
+    // A key either side may have put on a server stays on record as there.
+    for grant in &mut data.grants {
+        grant.present |= ours.grants.iter().chain(&theirs.grants).any(|g| g.id == grant.id && g.present);
     }
     keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);

@@ -8,7 +8,7 @@ mod oidc;
 mod share;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 use client::Client;
 pub use client::{Activity, check_url};
 pub use oidc::{Login, Session, begin_sign_in};
-pub use share::{Invite, InvitedHost, Member, Person, accept, cancel_invite, decline, find_person, invite, leave, members, redeem, remove_member, share};
+pub use share::{Invite, InvitedHost, Member, Person, accept, cancel_invite, decline, find_person, invite, leave, member_keys, members, redeem, remove_member, share};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,6 +34,11 @@ pub enum Error {
     NotFound,
     #[error("your sign-in provider did not give a verified email address, so sharing is unavailable")]
     NoEmail,
+    /// The account's vault was erased, by someone who lost its password.
+    #[error(
+        "this account's vault was erased from another device, so syncing has stopped. Nothing was uploaded and this device keeps its copy. Disconnect to use it only here; connecting again would upload it as the account's new vault"
+    )]
+    Erased,
     #[error("your sign-in has expired; sign in again")]
     SignInAgain,
     #[error("{0}")]
@@ -110,10 +115,34 @@ fn load(vault: &Vault, path: &Path) -> Result<Settings, Error> {
     serde_json::from_slice(&plain).map_err(|_| Error::Vault(tosh_core::Error::Corrupt))
 }
 
+/// Who this device syncs as. Stored unencrypted beside the settings, so that
+/// the lock screen can say: someone locked out may not remember.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Account {
+    pub server: String,
+    /// The signed-in account, or `None` when using a token.
+    pub account: Option<String>,
+}
+
+fn account_path(path: &Path) -> PathBuf {
+    path.with_extension("account.json")
+}
+
+/// Readable while the vault is locked. `None` if not known.
+pub fn account(path: &Path) -> Option<Account> {
+    serde_json::from_slice(&std::fs::read(account_path(path)).ok()?).ok()
+}
+
 fn save(vault: &Vault, path: &Path, settings: &Settings) -> Result<(), Error> {
     let plain = serde_json::to_vec(settings).map_err(|_| Error::Vault(tosh_core::Error::Corrupt))?;
     let plain = Zeroizing::new(plain);
     write_private(path, vault.seal_local(&plain)?.as_bytes())?;
+    let account = Account {
+        server: settings.server.clone(),
+        account: settings.session.as_ref().map(|s| s.name.clone()),
+    };
+    let account = serde_json::to_vec(&account).map_err(|_| Error::Vault(tosh_core::Error::Corrupt))?;
+    write_private(&account_path(path), &account)?;
     Ok(())
 }
 
@@ -135,10 +164,35 @@ pub fn status(slot: &Slot, path: &Path) -> Result<Option<Status>, Error> {
 }
 
 pub fn disconnect(path: &Path) -> Result<(), Error> {
+    remove(&account_path(path))?;
+    remove(path)
+}
+
+fn remove(path: &Path) -> Result<(), Error> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Vault(e.into())),
         _ => Ok(()),
     }
+}
+
+/// Removes everything Tosh keeps in these files, without needing the password.
+/// The server's copy is not touched. Each file is tried, whatever fails.
+pub fn erase(vault_path: &Path, path: &Path) -> Result<(), Error> {
+    let account = account_path(path);
+    let mut result = Ok(());
+    for file in [vault_path, path, account.as_path()] {
+        // And what an interrupted write may have left beside it.
+        for file in [file.to_path_buf(), file.with_extension("tmp")] {
+            result = result.and(remove(&file));
+        }
+    }
+    result
+}
+
+/// Deletes the account's vault on the server, for someone who has lost its
+/// password. Other devices that synced it stop, and keep their copies.
+pub fn erase_server_vault(server: &str, mut credential: Credential) -> Result<(), Error> {
+    credential.client(server)?.erase()
 }
 
 /// Removes the account and its data from this device. The server keeps its
@@ -261,7 +315,8 @@ pub fn connect(
             token,
             session,
             record_activity,
-            revision: 0,
+            // So that a vault erased before the first upload is noticed.
+            revision: if remote.vault.is_some() { remote.revision } else { 0 },
             last_sync: 0,
             base,
             header: vault.header().clone(),
@@ -378,6 +433,10 @@ fn exchange(slot: &Slot, path: &Path, client: &Client, mut settings: Settings) -
     let mut outcome = Outcome::default();
     for _ in 0..3 {
         let remote = client.download()?;
+        // Once synced, no vault means it was erased: ours must not go back up.
+        if remote.vault.is_none() && settings.revision > 0 {
+            return Err(Error::Erased);
+        }
         if remote.vault.is_some() && remote.revision < settings.revision {
             return Err(Error::Server(
                 "the server has an older copy than this device last saw; disconnect and connect again".into(),
@@ -421,7 +480,7 @@ fn exchange(slot: &Slot, path: &Path, client: &Client, mut settings: Settings) -
 
         let revision = match upload {
             None => remote.revision,
-            Some(text) => match client.upload(remote.revision, &text)? {
+            Some(text) => match client.upload(remote.revision, &text, settings.revision == 0)? {
                 Some(revision) => revision,
                 None => continue,
             },

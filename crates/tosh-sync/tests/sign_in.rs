@@ -848,7 +848,7 @@ fn an_invite_code_gives_its_share_at_once() {
     let share = asha.data().shares[0].id.clone();
     let members = tosh_sync::members(&asha.slot, &asha.sync, &share).unwrap();
     let public = ben.data().identity.unwrap().ssh_public().unwrap().to_string();
-    assert_eq!(members[0].public_key, Some(format!("{public} tosh:ben@example.com")));
+    assert_eq!(members[0].public_key, Some(public.clone()));
 
     // Removed and invited again, his key is sent again. Another code keeps the
     // share going meanwhile.
@@ -858,7 +858,7 @@ fn an_invite_code_gives_its_share_at_once() {
     tosh_sync::redeem(&ben.slot, &ben.sync, &invite("ben@example.com")).unwrap();
     asha.sync();
     let members = tosh_sync::members(&asha.slot, &asha.sync, &share).unwrap();
-    assert_eq!(members[0].public_key, Some(format!("{public} tosh:ben@example.com")));
+    assert_eq!(members[0].public_key, Some(public.clone()));
 
     asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
     asha.sync();

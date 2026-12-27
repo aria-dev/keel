@@ -37,6 +37,8 @@ export const api = {
   syncStatus: () => invoke('sync_status'),
   syncConnect: (server, token, password, recordActivity) =>
     invoke('sync_connect', { server, token, password, recordActivity }),
+  accessApply: (retry) => invoke('access_apply', { retry }),
+  accessPreview: (kind, root) => invoke('access_preview', { kind, root }),
   shareInvite: (kind, root, email) => invoke('share_invite', { kind, root, email }),
   shareRedeem: (code) => invoke('share_redeem', { code }),
   shareCodes: () => invoke('share_codes'),
@@ -55,4 +57,7 @@ export const api = {
   syncNow: () => invoke('sync_now'),
   syncDisconnect: () => invoke('sync_disconnect'),
   syncRestore: (server, token, password) => invoke('sync_restore', { server, token, password }),
+  syncAccount: () => invoke('sync_account'),
+  syncEraseServer: (server, token) => invoke('sync_erase_server', { server, token }),
+  eraseDevice: () => invoke('erase_device'),
 };

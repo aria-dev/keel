@@ -345,7 +345,7 @@ fn message(body: &str) -> Zeroizing<Vec<u8>> {
 
 impl Data {
     /// The group and everything under it, or nothing if it is gone.
-    fn subtree(&self, root: &str) -> Vec<String> {
+    pub(crate) fn subtree(&self, root: &str) -> Vec<String> {
         if !self.folders.iter().any(|f| f.id == root) {
             return Vec::new();
         }

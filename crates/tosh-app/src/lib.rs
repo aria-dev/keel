@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "macos")]
 mod menu;
+mod access;
 mod sessions;
 #[cfg(target_os = "macos")]
 mod sign_in_window;
@@ -25,6 +26,7 @@ pub(crate) struct AppState {
     /// A browser sign-in not yet used to set up sync.
     pub signed_in: Arc<std::sync::Mutex<Option<tosh_sync::Session>>>,
     pub sign_in_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    pub access: access::Failures,
 }
 
 pub fn run(context: tauri::Context) {
@@ -53,6 +55,7 @@ pub fn run(context: tauri::Context) {
                 syncing: Default::default(),
                 signed_in: Default::default(),
                 sign_in_cancelled: Default::default(),
+                access: Default::default(),
             });
             Ok(())
         })
@@ -90,8 +93,13 @@ pub fn run(context: tauri::Context) {
             sync::sync_restore,
             sync::sync_has_vault,
             sync::sync_sign_out,
+            sync::sync_account,
+            sync::sync_erase_server,
+            sync::erase_device,
             sync::sync_sign_in,
             sync::sync_sign_in_cancel,
+            access::access_apply,
+            access::access_preview,
             sync::share_invite,
             sync::share_redeem,
             sync::share_codes,

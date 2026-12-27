@@ -6,7 +6,7 @@ use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tosh_ssh::{Credential, Error, Event, Target, connect, generate_key, public_key_of};
+use tosh_ssh::{Credential, Error, Event, Target, authorized_keys, connect, generate_key, login, public_key_of};
 
 /// A server that accepts one password and echoes whatever it receives.
 struct Echo;
@@ -257,4 +257,95 @@ async fn a_key_from_the_vault_signs_in_without_any_file_or_agent() {
     ));
     let (session, _events) = connect(with(&ours.private_key, Some(fingerprint)), 80, 24).await.unwrap();
     session.close().await;
+}
+
+/// A server that runs commands with `sh` in its own home, and lets in the
+/// owner's password or any key in that home's `authorized_keys`.
+#[derive(Clone)]
+struct Machine(std::path::PathBuf);
+
+impl server::Handler for Machine {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(if password == "owner-pass" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn auth_publickey(&mut self, _: &str, offered: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        let installed = std::fs::read_to_string(self.0.join(".ssh/authorized_keys")).unwrap_or_default();
+        let offered = offered.public_key.to_openssh().unwrap_or_default();
+        Ok(if installed.lines().any(|l| l.starts_with(&offered)) {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        let status = std::process::Command::new("sh")
+            .args(["-c", &String::from_utf8_lossy(data)])
+            .env("HOME", self.0.to_string_lossy().replace('\\', "/"))
+            .status()?;
+        session.channel_success(channel)?;
+        session.exit_status_request(channel, status.code().unwrap_or(1) as u32)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, b"signed in to the test server\r\n$ ".to_vec())?;
+        Ok(())
+    }
+}
+
+/// The whole of granting and revoking, as the app does it.
+#[tokio::test]
+async fn a_granted_key_signs_in_until_it_is_removed() {
+    if std::process::Command::new("sh").arg("-c").arg("exit 0").status().is_err() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("tosh-machine-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let machine = Machine(home.clone());
+    let port = serve_with(move || machine.clone()).await;
+    let member = generate_key("tosh").unwrap();
+    let public = member.public_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+
+    let Err(Error::UnknownHost { fingerprint }) = connect(target(port, "owner-pass", None), 80, 24).await else {
+        panic!("expected an unseen host");
+    };
+    let as_owner = || target(port, "owner-pass", Some(fingerprint.clone()));
+    let as_member = || {
+        let mut to = target(port, "", Some(fingerprint.clone()));
+        to.credential = Credential::Auto {
+            own_key: Some(member.private_key.clone().into()),
+            identity_files: Vec::new(),
+            use_agent: false,
+        };
+        to
+    };
+    let run = async |command: Option<String>| login(as_owner()).await.unwrap().run(&command.unwrap()).await.unwrap();
+
+    assert!(matches!(connect(as_member(), 80, 24).await, Err(Error::AuthFailed)));
+    assert_eq!(run(authorized_keys::add(&public, "ben@example.com")).await, 0);
+    let (session, _events) = connect(as_member(), 80, 24).await.unwrap();
+    session.close().await;
+    assert_eq!(run(authorized_keys::remove(&public, "ben@example.com")).await, 0);
+    assert!(matches!(connect(as_member(), 80, 24).await, Err(Error::AuthFailed)));
+    std::fs::remove_dir_all(&home).unwrap();
 }

@@ -1,5 +1,7 @@
 //! Interactive SSH sessions, independent of any UI.
 
+pub mod authorized_keys;
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod config;
 #[cfg(target_os = "macos")]
@@ -137,41 +139,19 @@ pub async fn connect(target: Target, cols: u32, rows: u32) -> Result<(Session, m
 }
 
 async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mpsc::Receiver<Event>), Error> {
-    let mut config = client::Config::default();
-    config.keepalive_interval = Some(Duration::from_secs(30));
-    config.nodelay = true;
-    let config = Arc::new(config);
-    let rejected = Arc::new(Mutex::new(None));
-    let verifier = Verifier {
-        known: target.known_fingerprint.clone(),
-        rejected: rejected.clone(),
-    };
-
-    let connected = client::connect(config, (target.address.as_str(), target.port), verifier).await;
-    let mut handle = match connected {
-        Ok(handle) => handle,
-        Err(error) => {
-            let seen = rejected.lock().ok().and_then(|mut slot| slot.take());
-            return Err(match (seen, target.known_fingerprint) {
-                (Some(actual), Some(expected)) => Error::HostKeyChanged { expected, actual },
-                (Some(fingerprint), None) => Error::UnknownHost { fingerprint },
-                (None, _) => error.into(),
-            });
-        }
-    };
-
-    if !authenticate(&mut handle, target.username, target.credential).await? {
-        return Err(Error::AuthFailed);
-    }
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let mosh_at = (target.address.clone(), target.port);
+    let (tmux, mosh) = (target.tmux, target.mosh);
+    let mut handle = log_in(target).await?;
 
     // Checked up front: otherwise the session just closes, with mosh saying nothing useful.
-    if target.tmux && !succeeds(&mut handle, "command -v tmux").await? {
+    if tmux && !succeeds(&mut handle, "command -v tmux").await? {
         return Err(Error::NoTmux);
     }
-    let startup = target.tmux.then_some(TMUX);
-    if target.mosh {
+    let startup = tmux.then_some(TMUX);
+    if mosh {
         #[cfg(target_os = "macos")]
-        return mosh::open(&mut handle, (&target.address, target.port), startup, cols, rows).await;
+        return mosh::open(&mut handle, (&mosh_at.0, mosh_at.1), startup, cols, rows).await;
         #[cfg(not(target_os = "macos"))]
         return Err(Error::Mosh("mosh is only supported on macOS".into()));
     }
@@ -231,19 +211,75 @@ async fn open_shell(target: Target, cols: u32, rows: u32) -> Result<(Session, mp
     Ok((Session { input: input_tx }, event_rx))
 }
 
+/// Connects, checks the server's key and logs in.
+async fn log_in(target: Target) -> Result<client::Handle<Verifier>, Error> {
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.nodelay = true;
+    let config = Arc::new(config);
+    let rejected = Arc::new(Mutex::new(None));
+    let verifier = Verifier {
+        known: target.known_fingerprint.clone(),
+        rejected: rejected.clone(),
+    };
+
+    let connected = client::connect(config, (target.address.as_str(), target.port), verifier).await;
+    let mut handle = match connected {
+        Ok(handle) => handle,
+        Err(error) => {
+            let seen = rejected.lock().ok().and_then(|mut slot| slot.take());
+            return Err(match (seen, target.known_fingerprint) {
+                (Some(actual), Some(expected)) => Error::HostKeyChanged { expected, actual },
+                (Some(fingerprint), None) => Error::UnknownHost { fingerprint },
+                (None, _) => error.into(),
+            });
+        }
+    };
+
+    if !authenticate(&mut handle, target.username, target.credential).await? {
+        return Err(Error::AuthFailed);
+    }
+
+    Ok(handle)
+}
+
+/// A signed-in connection for one command, without a terminal.
+pub struct Login(client::Handle<Verifier>);
+
+pub async fn login(target: Target) -> Result<Login, Error> {
+    let handle = tokio::time::timeout(CONNECT_TIMEOUT, log_in(target))
+        .await
+        .map_err(|_| Error::Timeout)??;
+    Ok(Login(handle))
+}
+
+impl Login {
+    /// Runs `command` and returns its exit status.
+    pub async fn run(mut self, command: &str) -> Result<u32, Error> {
+        tokio::time::timeout(CONNECT_TIMEOUT, exit_status(&mut self.0, command))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+}
+
 /// Runs a command without a terminal and reports whether it exited with zero.
 async fn succeeds(handle: &mut client::Handle<Verifier>, command: &str) -> Result<bool, Error> {
+    Ok(exit_status(handle, command).await? == 0)
+}
+
+async fn exit_status(handle: &mut client::Handle<Verifier>, command: &str) -> Result<u32, Error> {
     let mut channel = handle.channel_open_session().await?;
     channel.exec(true, command).await?;
-    let mut ok = false;
+    // A command killed before reporting has not succeeded.
+    let mut status = u32::MAX;
     while let Some(message) = channel.wait().await {
         match message {
-            ChannelMsg::ExitStatus { exit_status } => ok = exit_status == 0,
+            ChannelMsg::ExitStatus { exit_status } => status = exit_status,
             ChannelMsg::Close => break,
             _ => {}
         }
     }
-    Ok(ok)
+    Ok(status)
 }
 
 async fn authenticate(
@@ -350,6 +386,13 @@ pub fn generate_key(comment: &str) -> Result<KeyPair, Error> {
         private_key: key.to_openssh(LineEnding::LF).map_err(|_| Error::BadKey)?.to_string(),
         public_key: key.public_key().to_openssh().map_err(|_| Error::BadKey)?,
     })
+}
+
+/// The fingerprint of an OpenSSH public key line, as servers report it.
+pub fn fingerprint_of(public_key: &str) -> Option<String> {
+    let body = public_key.split_whitespace().nth(1)?;
+    let key = russh::keys::parse_public_key_base64(body).ok()?;
+    Some(key.fingerprint(HashAlg::Sha256).to_string())
 }
 
 /// Checks that a pasted private key can be used and returns its public half.

@@ -11,7 +11,7 @@
   import { needsPassphrase } from './key-text.js';
   import { contextMenu, SEPARATOR } from './menu.svelte.js';
 
-  let { keys, onchanged } = $props();
+  let { keys, sharedAccess, onchanged } = $props();
 
   let importing = $state(false);
   let name = $state('');
@@ -134,6 +134,18 @@
       <div class="actions"><button class="primary">Import</button></div>
     </form>
   {/if}
+  {#if sharedAccess}
+    <article class="card">
+      <div class="main">
+        <span class="badge" style:background={colour('tosh')}><KeyRound size={20} /></span>
+        <span class="text">
+          <strong>Your Tosh key for shared servers</strong>
+          <span class="muted">Used on {sharedAccess.hosts.length} {sharedAccess.hosts.length === 1 ? 'server' : 'servers'} shared with you. Owners give it access; the private half stays in your vault.</span>
+          <span class="muted mono">{sharedAccess.fingerprint}</span>
+        </span>
+      </div>
+    </article>
+  {/if}
   {#each keys as key (key.id)}
     <article class="card" {@attach contextMenu(() => keyItems(key))}>
       <div class="main">
@@ -144,7 +156,7 @@
       <button class="ghost" title="Delete key" onclick={() => remove(key)}><Trash size={15} /></button>
     </article>
   {:else}
-    <p class="muted">No keys yet. Generate one and add its public key to <code>~/.ssh/authorized_keys</code> on your server.</p>
+    {#if !sharedAccess}<p class="muted">No keys yet. Generate one and add its public key to <code>~/.ssh/authorized_keys</code> on your server.</p>{/if}
   {/each}
 </section>
 

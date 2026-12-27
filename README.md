@@ -65,8 +65,10 @@ and only for that email. The owner's changes are signed, so the sync server cann
 back older ones, and arrive within about a minute.
 
 Each person has their own SSH key for servers shared with them, made by Tosh and kept in their vault.
-The owner copies its public half from the sharing panel into `authorized_keys` on each server; the
-member then connects without being handed any key. The sync server must be at least as new as the app.
+While the owner's app is open it adds that key to `~/.ssh/authorized_keys` on each shared server,
+signing in as the owner does, and removes it when the person or the share is removed. Its lines are
+tagged `tosh:<email>`, others are never touched, and the previous file is kept as
+`authorized_keys.tosh-backup`. Sessions already open are not ended. The sync server must be at least as new as the app.
 
 ## Snippets
 

@@ -6,7 +6,7 @@
   import SessionFields from './SessionFields.svelte';
   import { inherited } from './inherit.js';
 
-  let { host, projectId, folders, keys, shares, onclose, onsaved } = $props();
+  let { host, projectId, folders, keys, shares, sharedAccess, onclose, onsaved } = $props();
 
   // The form works on a copy taken when it opens.
   const initial = untrack(() => $state.snapshot(host));
@@ -67,7 +67,7 @@
       </select>
     </label>
   </div>
-  <AuthFields bind:kind bind:password bind:keyId {keys} group={defaults.auth} keepsPassword={initial.auth_kind === 'password'} />
+  <AuthFields bind:kind bind:password bind:keyId {keys} group={defaults.auth} toshKey={sharedAccess?.hosts.includes(initial.id) ? sharedAccess.fingerprint : null} keepsPassword={initial.auth_kind === 'password'} />
   <SessionFields bind:mosh bind:tmux group={defaults} />
 </Drawer>
 

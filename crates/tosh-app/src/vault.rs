@@ -117,6 +117,16 @@ pub(crate) struct Tree {
     shares: Vec<ShareView>,
     /// What others compare before sharing with this person.
     fingerprint: Option<String>,
+    /// Our key for servers shared with us, if anything is.
+    shared_access: Option<SharedAccess>,
+}
+
+#[derive(Serialize)]
+struct SharedAccess {
+    public_key: String,
+    fingerprint: String,
+    /// The hosts that are signed in to with it unless we choose otherwise.
+    hosts: Vec<String>,
 }
 
 /// A share without its key.
@@ -262,6 +272,19 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
                         .collect(),
                 })
                 .collect(),
+            shared_access: data
+                .identity
+                .as_ref()
+                .and_then(|i| i.ssh_public())
+                .and_then(|public| {
+                    let hosts: Vec<String> = data.hosts.iter().filter(|h| data.is_received(&h.id)).map(|h| h.id.clone()).collect();
+                    Some(SharedAccess {
+                        fingerprint: tosh_ssh::fingerprint_of(public)?,
+                        public_key: public.to_string(),
+                        hosts,
+                    })
+                })
+                .filter(|a| !a.hosts.is_empty()),
             fingerprint: data
                 .identity
                 .as_ref()

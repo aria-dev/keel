@@ -10,7 +10,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
-use tosh_core::{Auth, Error, new_id};
+use tosh_core::{Auth, Data, Error, Host, new_id};
 use tosh_ssh::{Credential, Event, Session, Target};
 
 use crate::AppState;
@@ -183,6 +183,48 @@ pub(crate) enum Connected {
     HostChanged { expected: String, actual: String },
 }
 
+/// What to sign in to a host with.
+pub(crate) fn credential(data: &Data, host: &Host, auth: &Auth) -> Result<Credential, Error> {
+    Ok(match auth {
+        Auth::Inherit | Auth::Auto => Credential::Auto {
+            // Our key for servers shared with us. Offering it gives an
+            // address nothing to reuse, so a changed one is not held back.
+            own_key: data
+                .is_received(&host.id)
+                .then(|| data.identity.as_ref().and_then(|i| i.ssh_private()))
+                .flatten()
+                .map(|key| key.to_string().into()),
+            identity_files: Vec::new(),
+            use_agent: true,
+        },
+        Auth::Password { password } => Credential::Password(password.clone().into()),
+        Auth::Key { key_id } => {
+            let key = data
+                .keys
+                .iter()
+                .find(|k| &k.id == key_id)
+                .ok_or_else(|| Error::Invalid("key not found".into()))?;
+            Credential::Key {
+                private_key: key.private_key.clone().into(),
+                passphrase: key.passphrase.clone().map(Into::into),
+            }
+        }
+    })
+}
+
+/// Fills in what `~/.ssh/config` says about the address, where there is one.
+pub(crate) async fn resolve(target: Target, port_set: bool) -> Result<Target, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return tauri::async_runtime::spawn_blocking(move || apply_ssh_config(target, port_set))
+        .await
+        .map_err(text)?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = port_set;
+        Ok(target)
+    }
+}
+
 /// `trust` is a fingerprint the user has just approved for an unseen host.
 #[tauri::command]
 pub(crate) async fn ssh_connect(
@@ -201,31 +243,7 @@ pub(crate) async fn ssh_connect(
             .find(|h| h.id == host_id)
             .ok_or_else(|| Error::Invalid("no such host".into()))?;
         let settings = data.effective(host);
-        let credential = match &settings.auth {
-            Auth::Inherit | Auth::Auto => Credential::Auto {
-                // Our key for servers shared with us. Offering it gives an
-                // address nothing to reuse, so a changed one is not held back.
-                own_key: data
-                    .is_received(&host.id)
-                    .then(|| data.identity.as_ref().and_then(|i| i.ssh_private()))
-                    .flatten()
-                    .map(|key| key.to_string().into()),
-                identity_files: Vec::new(),
-                use_agent: true,
-            },
-            Auth::Password { password } => Credential::Password(password.clone().into()),
-            Auth::Key { key_id } => {
-                let key = data
-                    .keys
-                    .iter()
-                    .find(|k| &k.id == key_id)
-                    .ok_or_else(|| Error::Invalid("key not found".into()))?;
-                Credential::Key {
-                    private_key: key.private_key.clone().into(),
-                    passphrase: key.passphrase.clone().map(Into::into),
-                }
-            }
-        };
+        let credential = credential(data, host, &settings.auth)?;
         let port = settings.port.unwrap_or(22);
         let saved = data.fingerprint_for(&host.address, port).map(String::from);
         // An approval never overrides a fingerprint that is already saved.
@@ -245,14 +263,7 @@ pub(crate) async fn ssh_connect(
 
     // The fingerprint is remembered under the name the user typed, not the resolved one.
     let (address, port) = (target.address.clone(), target.port);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        target = tauri::async_runtime::spawn_blocking(move || apply_ssh_config(target, port_set))
-            .await
-            .map_err(text)??;
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let _ = port_set;
+    target = resolve(target, port_set).await?;
     if target.username.is_empty() {
         return Err("enter a username for this host".into());
     }
