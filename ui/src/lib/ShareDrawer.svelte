@@ -50,9 +50,7 @@
         return;
       }
       if (!person.verified) {
-        code = await api.shareInvite(item.kind, item.id, person);
-        copied = false;
-        await load();
+        await createCode();
         return;
       }
       await changing(() => api.shareAdd(item.kind, item.id, person));
@@ -75,6 +73,15 @@
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
+
+  async function createCode() {
+    code = await api.shareInvite(item.kind, item.id, person);
+    copied = false;
+    await load();
+  }
+
+  /** For when they are asked for one, though we hold their keys already. */
+  const newCode = () => run(createCode);
 
   async function copy() {
     await navigator.clipboard.writeText(code);
@@ -139,6 +146,7 @@
         <span class="muted">{person.email}</span>
         {#if person.verified}
           <span class="muted">Confirmed with an invite code.</span>
+          <button type="button" disabled={busy} onclick={newCode}>Send a new code instead</button>
         {:else if person.changed}
           <span class="error">Their key has changed since you confirmed it. Make sure it is really them, then send a new code.</span>
         {:else}

@@ -167,6 +167,9 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
         return;
     };
     let link = data.shares.remove(at);
+    if link.mine {
+        data.codes.retain(|c| c.root != link.root);
+    }
     if !link.mine {
         // If we deleted the shared item ourselves, what is left is kept.
         if data.has_root(&link) {
@@ -321,7 +324,8 @@ fn update(
         };
         let ours = data(slot)?.published(&link);
         let seen = theirs.as_ref().map_or(link.version, |(version, _)| link.version.max(*version));
-        let version = if theirs.is_some_and(|(_, theirs)| theirs == ours) {
+        let current = theirs.is_some_and(|(version, theirs)| version >= link.version && theirs == ours);
+        let version = if current {
             Some(seen)
         } else {
             let body = json!({ "base": remote.revision, "doc": link.seal(identity, seen + 1, &ours)? });
@@ -453,14 +457,14 @@ fn add_member(
     client: &Client,
     settings: &Settings,
     identity: &Identity,
-    (kind, root): (Root, &str),
+    (kind, root, new_id): (Root, &str, String),
     contact: &Contact,
 ) -> Result<(), Error> {
     let vault = data(slot)?;
     let link = match shareable(&vault, kind, root)? {
         Some(link) => link,
         None => {
-            let mut link = Link::new(new_id(), kind, root.into(), String::new());
+            let mut link = Link::new(new_id, kind, root.into(), String::new());
             link.version = 1;
             let body = json!({
                 "id": link.id,
@@ -499,7 +503,7 @@ pub fn share(
     if contact.encryption != person.public_key {
         return Err(refusal("their key has changed; send them a new invite code"));
     }
-    add_member(slot, path, &client, &settings, &identity, (kind, root), &contact)?;
+    add_member(slot, path, &client, &settings, &identity, (kind, root, new_id()), &contact)?;
     crate::sync(slot, path)?;
     Ok(())
 }
@@ -556,6 +560,9 @@ pub fn cancel_invite(slot: &Slot, path: &Path, id: &str) -> Result<(), Error> {
 /// Confirms the sender of a code and answers it. Returns their email.
 pub fn redeem(slot: &Slot, path: &Path, code: &str) -> Result<String, Error> {
     let offer = Offer::read(code)?;
+    if offer.expires <= now() {
+        return Err(refusal("that code has expired; ask them for a new one"));
+    }
     // Publishes our key, which they need to share with us.
     crate::sync(slot, path)?;
     let (_, client) = account(slot, path)?;
@@ -622,13 +629,20 @@ fn answers(
         let Some(code) = data(slot)?.codes.iter().find(|c| c.id == answer.id).cloned() else {
             continue;
         };
-        match code.accept(identity, &me.email, &reply.from, &answer)? {
+        match code.accept(identity, &me.email, &reply.from, &answer).unwrap_or(None) {
             Some(contact) => {
                 edit(slot, |d| {
                     d.pin(contact.clone());
                     d.codes.retain(|c| c.id != code.id);
                 })?;
-                if let Err(error) = add_member(slot, path, client, settings, identity, (code.kind, &code.root), &contact) {
+                let vault = data(slot)?;
+                let there = vault.folders.iter().any(|f| f.id == code.root) || vault.hosts.iter().any(|h| h.id == code.root);
+                // Named after the code, so that two of our devices answering at
+                // once cannot make two shares of one item.
+                let added = there.then(|| {
+                    add_member(slot, path, client, settings, identity, (code.kind, &code.root, code.id.clone()), &contact)
+                });
+                if let Some(Err(error)) = added {
                     problems.push(format!("{} is confirmed, but sharing with them failed: {error}.", code.email));
                 }
             }
@@ -651,6 +665,11 @@ pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Err
 /// Removes someone. With no one left, the item stops being shared.
 pub fn remove_member(slot: &Slot, path: &Path, share: &str, member: &str) -> Result<(), Error> {
     let (_, client) = account(slot, path)?;
+    // A code still out for them would let them back in.
+    edit(slot, |d| {
+        let root = d.shares.iter().find(|l| l.id == share).map(|l| l.root.clone());
+        d.codes.retain(|c| !(c.account == member && Some(&c.root) == root.as_ref()));
+    })?;
     client.call("DELETE", &format!("/v1/shares/{share}/members/{member}"), None)?;
     if members(slot, path, share)?.is_empty() {
         leave(slot, path, share)?;

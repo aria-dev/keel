@@ -1,5 +1,6 @@
 //! Who may do what with a share, against a stand-in OpenID Connect provider.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -52,7 +53,9 @@ impl Fixture {
                 .route("/keys", get(move || async move { keys })),
         );
 
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        static STARTED: AtomicU32 = AtomicU32::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let unique = format!("{nanos}-{}", STARTED.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().join(format!("tosh-sharing-{}-{unique}", std::process::id()));
         let (listener, server) = bind();
         let oidc = Oidc::new(issuer.clone(), "tosh".into(), None).unwrap();

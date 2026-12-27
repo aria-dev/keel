@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use serde::de::DeserializeOwned;
@@ -20,6 +20,9 @@ const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 const ACCOUNT: &str = "oidc-";
 
 pub struct Store(PathBuf);
+
+/// As long as an invite code can be answered.
+const REPLY_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Stored {
@@ -204,8 +207,19 @@ impl Store {
         };
         let mut found = Vec::new();
         for entry in entries {
-            let from = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(reply) = read_json(&folder.join(&from))? {
+            let entry = entry?;
+            let from = entry.file_name().to_string_lossy().into_owned();
+            // A half-written one has an extension; an account name has none.
+            if from.contains('.') {
+                continue;
+            }
+            // Its code has lapsed, and it must not take up room for good.
+            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age > REPLY_LIFETIME) {
+                let _ = fs::remove_file(entry.path());
+                continue;
+            }
+            if let Ok(Some(reply)) = read_json(&entry.path()) {
                 found.push((from, reply));
             }
         }

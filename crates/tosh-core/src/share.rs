@@ -113,6 +113,18 @@ impl Identity {
         self.signing.as_deref()
     }
 
+    /// The signing key `other` has for this same identity, if we have none.
+    pub(crate) fn take_signing(&mut self, other: &Self) {
+        if self.signing.is_none() && self.secret == other.secret {
+            self.signing.clone_from(&other.signing);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_signing(&mut self) {
+        self.signing = None;
+    }
+
     /// Gives an older identity its signing key. `true` if it did.
     pub fn ensure_signing(&mut self) -> bool {
         let missing = self.signing.is_none();
@@ -221,6 +233,7 @@ impl Link {
             .map_err(|_| Error::Corrupt)?,
         );
         let signed = Signed {
+            schema: crate::SCHEMA,
             signature: identity.sign(&message(&body))?,
             body: body.to_string(),
         };
@@ -247,6 +260,10 @@ impl Link {
 
 #[derive(Serialize, Deserialize)]
 struct Signed {
+    /// Read by apps from before signing, which would otherwise take this for
+    /// an empty share and delete what they have. They report it as newer.
+    #[serde(default)]
+    schema: u32,
     body: String,
     signature: String,
 }
@@ -909,5 +926,17 @@ mod tests {
         let mut link = Link::new("i".into(), Root::Host, "r".into(), "o".into());
         link.zeroize();
         assert!(link.key.is_empty());
+    }
+
+    #[test]
+    fn an_app_from_before_signing_refuses_a_signed_document() {
+        let identity = Identity::generate();
+        let link = Link::new("i".into(), Root::Host, "r".into(), "o".into());
+        let doc = link.seal(&identity, 1, &Data::default()).unwrap();
+        let sealed: Sealed = serde_json::from_str(&doc).unwrap();
+        let plain = crypto::open(&link.data_key().unwrap(), &sealed).unwrap();
+        let signed: Signed = serde_json::from_slice(&plain).unwrap();
+        // Schema 3 was the last without signing.
+        assert!(signed.schema > 3);
     }
 }

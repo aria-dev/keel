@@ -75,6 +75,8 @@ pub struct Offer {
     pub email: String,
     pub encryption: String,
     pub signing: String,
+    /// Seconds since 1970.
+    pub expires: u64,
 }
 
 fn code_id(secret: &[u8]) -> String {
@@ -101,7 +103,7 @@ impl Offer {
         let (keys, email) = code.strip_prefix(PREFIX).and_then(|c| c.split_once('.')).ok_or_else(bad)?;
         let keys = Zeroizing::new(BASE64URL_NOPAD.decode(keys.as_bytes()).map_err(|_| bad())?);
         let email = BASE64URL_NOPAD.decode(email.as_bytes()).map_err(|_| bad())?;
-        if keys.len() != 80 {
+        if keys.len() != 88 {
             return Err(bad());
         }
         let mut secret = Zeroizing::new([0u8; 16]);
@@ -109,7 +111,8 @@ impl Offer {
         Ok(Self {
             secret,
             signing: BASE64.encode(&keys[16..48]),
-            encryption: BASE64.encode(&keys[48..]),
+            encryption: BASE64.encode(&keys[48..80]),
+            expires: u64::from_be_bytes(keys[80..].try_into().map_err(|_| bad())?),
             email: String::from_utf8(email).map_err(|_| bad())?.to_lowercase(),
         })
     }
@@ -139,10 +142,12 @@ impl Code {
         now: u64,
     ) -> Result<(Self, Zeroizing<String>)> {
         let secret = Zeroizing::new(crypto::random::<16>());
-        let mut keys = Zeroizing::new(Vec::with_capacity(80));
+        let mut keys = Zeroizing::new(Vec::with_capacity(88));
         keys.extend_from_slice(secret.as_ref());
         keys.extend_from_slice(&bytes32(&identity.signing_public()?)?);
         keys.extend_from_slice(&bytes32(&identity.public_key()?)?);
+        let expires = now + CODE_LIFETIME;
+        keys.extend_from_slice(&expires.to_be_bytes());
         let text = Zeroizing::new(format!(
             "{PREFIX}{}.{}",
             BASE64URL_NOPAD.encode(&keys),
@@ -153,7 +158,7 @@ impl Code {
             secret: BASE64.encode(secret.as_ref()),
             email: email.to_lowercase(),
             account: account.into(),
-            expires: now + CODE_LIFETIME,
+            expires,
             kind,
             root: root.into(),
         };
@@ -241,6 +246,7 @@ mod tests {
         let wrapped = format!("  {}\n{} ", &text[..40], &text[40..]);
         let offer = Offer::read(&wrapped).unwrap();
         assert_eq!(offer.email, OWNER);
+        assert_eq!(offer.expires, code.expires);
         assert_eq!(offer.signing, owner.signing_public().unwrap());
         assert_eq!(offer.encryption, owner.public_key().unwrap());
 
