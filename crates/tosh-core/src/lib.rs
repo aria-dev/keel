@@ -10,7 +10,7 @@ mod vault;
 pub use merge::{Merged, align_projects, merge};
 pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, SCHEMA, Snippet, SshKey, new_id};
 pub use share::{Endpoint, Identity, Link, Root, fingerprint};
-pub use trust::{Answer, CODE_LIFETIME, Code, Contact, Offer};
+pub use trust::{CODE_LIFETIME, Code, Contact, Offer, Parcel};
 pub use vault::{Header, Remote, Vault, write_private};
 
 #[derive(Debug, thiserror::Error)]

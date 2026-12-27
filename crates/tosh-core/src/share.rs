@@ -143,6 +143,14 @@ impl Identity {
     }
 }
 
+/// A share's key, locked so that only the holder of `public_key` can read it.
+pub(crate) fn seal_key(key: &str, public_key: &str) -> Result<String> {
+    let sealed = PublicKey::from(bytes32(public_key)?)
+        .seal(&mut OsRng, Zeroizing::new(bytes32(key)?).as_ref())
+        .map_err(|_| Error::Corrupt)?;
+    Ok(BASE64.encode(&sealed))
+}
+
 /// Short enough to read out, to check that a public key is really theirs.
 pub fn fingerprint(public_key: &str) -> Result<String> {
     let digest = Sha256::digest(bytes32(public_key)?);
@@ -211,10 +219,11 @@ impl Link {
 
     /// This share's key, locked so that only the holder of `public_key` can read it.
     pub fn key_for(&self, public_key: &str) -> Result<String> {
-        let sealed = PublicKey::from(bytes32(public_key)?)
-            .seal(&mut OsRng, &bytes32(&self.key)?)
-            .map_err(|_| Error::Corrupt)?;
-        Ok(BASE64.encode(&sealed))
+        seal_key(&self.key, public_key)
+    }
+
+    pub(crate) fn secret_text(&self) -> &str {
+        &self.key
     }
 
     fn data_key(&self) -> Result<Key> {

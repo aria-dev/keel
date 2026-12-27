@@ -791,7 +791,7 @@ fn shares_that_cannot_be_sent_for_want_of_an_email_count_as_unsynced() {
 }
 
 #[test]
-fn an_invite_code_confirms_both_people_and_then_shares() {
+fn an_invite_code_gives_its_share_at_once() {
     let dir = std::env::temp_dir().join(format!("tosh-code-{}", new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -801,7 +801,6 @@ fn an_invite_code_confirms_both_people_and_then_shares() {
     let (listener, server) = bind(&runtime);
     serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
     let asha = Device::new(&dir, &provider, &server, "asha");
-    let ben = Device::new(&dir, &provider, &server, "ben");
     asha.update(|d| {
         d.upsert_project(Project {
             id: "work".into(),
@@ -817,61 +816,52 @@ fn an_invite_code_confirms_both_people_and_then_shares() {
     })
     .unwrap();
     let outcome = |device: &Device| tosh_sync::sync(&device.slot, &device.sync).unwrap();
-    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    assert!(!person.verified && !person.changed);
-    // Not before they are confirmed.
-    assert!(tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).is_err());
+    let invite = |email: &str| tosh_sync::invite(&asha.slot, &asha.sync, Root::Folder, "servers", email);
 
-    let code = tosh_sync::invite(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
-    assert_eq!(asha.data().codes.len(), 1);
-    // Nothing is shared until it is answered.
-    asha.sync();
-    assert!(asha.data().shares.is_empty());
+    // A code no one uses, once withdrawn, leaves nothing shared.
+    invite("nobody@example.com").unwrap();
+    let id = asha.data().codes[0].id.clone();
+    tosh_sync::cancel_invite(&asha.slot, &asha.sync, &id).unwrap();
+    assert!(asha.data().codes.is_empty() && asha.data().shares.is_empty());
 
-    assert_eq!(tosh_sync::redeem(&ben.slot, &ben.sync, &code).unwrap(), "asha@example.com");
-    assert_eq!(outcome(&asha).problems, Vec::<String>::new());
-    assert!(asha.data().codes.is_empty(), "a code works once");
-    assert_eq!(asha.data().shares.len(), 1);
-    let confirmed = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    assert!(confirmed.verified);
-
-    ben.accept();
-    assert_eq!(ben.labels(), ["web"]);
-
-    // Using it again changes nothing: the answer matches no code.
-    tosh_sync::redeem(&ben.slot, &ben.sync, &code).unwrap();
-    assert_eq!(outcome(&asha).problems, Vec::<String>::new());
-
-    // A share from someone unconfirmed is not offered.
+    // Made before the other person has ever signed in.
+    assert!(invite("asha@example.com").is_err());
+    let code = invite("Ben@example.com").unwrap();
+    let ben = Device::new(&dir, &provider, &server, "ben");
     let cara = Device::new(&dir, &provider, &server, "cara");
-    let person = tosh_sync::find_person(&asha.slot, &asha.sync, "cara@example.com").unwrap();
-    let identity = cara.data().identity.unwrap();
-    asha.update(|d| {
-        d.pin(Contact {
-            email: "cara@example.com".into(),
-            account: person.account.clone(),
-            encryption: identity.public_key().unwrap(),
-            signing: identity.signing_public().unwrap(),
-        })
-    })
-    .unwrap();
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
-    let waiting = outcome(&cara);
-    assert!(waiting.pending.is_empty() && cara.data().shares.is_empty());
-    assert!(waiting.problems[0].contains("invite code"), "{:?}", waiting.problems);
+    assert!(tosh_sync::redeem(&cara.slot, &cara.sync, &code).is_err(), "it is not for her");
 
-    // An owner signing with another key than the one confirmed is refused.
+    // The owner does nothing further, and Ben is asked nothing.
+    assert_eq!(tosh_sync::redeem(&ben.slot, &ben.sync, &code).unwrap(), "asha@example.com");
+    assert_eq!(ben.labels(), ["web"]);
+    let after = outcome(&ben);
+    assert!(after.pending.is_empty() && after.problems.is_empty(), "{:?}", after.problems);
+    assert!(tosh_sync::redeem(&ben.slot, &ben.sync, &code).is_err(), "a code works once");
+
+    // The owner learns Ben's keys whenever she next syncs.
+    assert!(outcome(&asha).problems.is_empty());
+    assert!(asha.data().codes.is_empty());
+    let signing = ben.data().identity.unwrap().signing_public().unwrap();
+    assert_eq!(asha.data().contact("ben@example.com").unwrap().signing, signing);
+
+    asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
+    asha.sync();
+    ben.sync();
+    assert_eq!(ben.labels(), ["web", "late"]);
+
+    // An owner signing with another key than the code gave is refused.
+    let other = cara.data().identity.unwrap().signing_public().unwrap();
     ben.update(|d| {
         let mut owner = d.contact("asha@example.com").unwrap().clone();
-        owner.signing = identity.signing_public().unwrap();
+        owner.signing = other.clone();
         d.pin(owner);
     })
     .unwrap();
-    asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
+    asha.update(|d| d.upsert_host(host("later", "servers"))).unwrap();
     asha.sync();
     let refused = outcome(&ben);
     assert!(refused.problems[0].contains("not signed"), "{:?}", refused.problems);
-    assert_eq!(ben.labels(), ["web"]);
+    assert_eq!(ben.labels(), ["web", "late"]);
 
     std::fs::remove_dir_all(dir).unwrap();
 }

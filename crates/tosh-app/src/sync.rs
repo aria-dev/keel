@@ -236,10 +236,10 @@ pub(crate) async fn share_invite(
     state: State<'_, AppState>,
     kind: Root,
     root: String,
-    person: Person,
+    email: String,
 ) -> Reply<String> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::invite(&vault, &path, kind, &root, &person))
+    exclusive(&state, move || tosh_sync::invite(&vault, &path, kind, &root, &email))
         .await?
         .map_err(text)
 }
