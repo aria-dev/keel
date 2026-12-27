@@ -21,6 +21,9 @@ const ACCOUNT: &str = "oidc-";
 
 pub struct Store(PathBuf);
 
+/// How long an invite code can be used.
+const INVITE_LIFETIME: u64 = 7 * 24 * 60 * 60;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Stored {
     pub revision: u64,
@@ -54,6 +57,24 @@ pub(crate) struct Member {
     pub email: String,
     pub editor: bool,
     pub sealed_key: String,
+    /// Sent by a member who joined with an invite code, for the owner to check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<String>,
+}
+
+/// An invitation to a share. The parcel is encrypted with a key taken from the
+/// code, which the server never sees.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Invite {
+    /// The account that made it.
+    pub owner: String,
+    pub share: String,
+    pub email: String,
+    pub parcel: String,
+    /// Seconds since 1970, by the server's clock.
+    pub created: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +212,55 @@ impl Store {
     pub(crate) fn save_profile(&self, account: &str, profile: &Profile) -> io::Result<()> {
         let bytes = serde_json::to_vec(profile).map_err(io::Error::other)?;
         replace(&self.dir(account).join("profile.json"), &bytes)
+    }
+
+    /// Invite `id`, which callers must have checked is safe as a file name. One
+    /// past its time is removed and not returned.
+    pub(crate) fn invite(&self, id: &str) -> io::Result<Option<Invite>> {
+        let path = self.invite_path(id);
+        let found: Option<Invite> = read_json(&path)?;
+        match found {
+            Some(invite) if now().saturating_sub(invite.created) >= INVITE_LIFETIME => {
+                remove_if_there(&path)?;
+                Ok(None)
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Every open invite as (id, invite).
+    pub(crate) fn invites(&self) -> io::Result<Vec<(String, Invite)>> {
+        let entries = match fs::read_dir(self.0.join("invites")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            // A half-written one has another extension.
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if let Some(invite) = self.invite(id)? {
+                found.push((id.into(), invite));
+            }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn save_invite(&self, id: &str, invite: &Invite) -> io::Result<()> {
+        private_dir(&self.0.join("invites"))?;
+        let bytes = serde_json::to_vec(invite).map_err(io::Error::other)?;
+        replace(&self.invite_path(id), &bytes)
+    }
+
+    pub(crate) fn delete_invite(&self, id: &str) -> io::Result<()> {
+        remove_if_there(&self.invite_path(id))
+    }
+
+    fn invite_path(&self, id: &str) -> PathBuf {
+        self.0.join("invites").join(format!("{id}.json"))
     }
 
     /// Every published profile as (account, profile).
@@ -421,6 +491,19 @@ impl Store {
     fn save_users(&self, users: &BTreeMap<String, String>) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(users).map_err(io::Error::other)?;
         replace(&self.0.join("users.json"), &bytes)
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

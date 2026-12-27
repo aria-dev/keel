@@ -1,5 +1,5 @@
 <script>
-  import { api } from './api.js';
+  import { api, DEFAULT_SERVER } from './api.js';
   import SignIn from './SignIn.svelte';
 
   let { status, onunlocked } = $props();
@@ -15,7 +15,7 @@
   // First launch: sign in first, or skip and keep everything on this device.
   let step = $state('signin'); // 'signin' | 'download' | 'create'
   let skipped = $state(false);
-  let server = $state(import.meta.env.VITE_TOSH_SERVER ?? '');
+  let server = $state(DEFAULT_SERVER);
   let token = $state('');
   let account = $state('');
   let syncProblem = $state('');

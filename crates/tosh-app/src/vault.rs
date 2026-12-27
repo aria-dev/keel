@@ -292,6 +292,9 @@ pub(crate) fn share_allow(state: State<'_, AppState>, host: String, address: Str
 #[tauri::command]
 pub(crate) fn save_project(state: State<'_, AppState>, id: Option<String>, name: String) -> Reply<String> {
     let id = id.unwrap_or_else(new_id);
+    if name.trim().eq_ignore_ascii_case("Shared with me") {
+        return Err("that name is used for what others share with you".into());
+    }
     let project = Project {
         id: id.clone(),
         name: name.trim().into(),

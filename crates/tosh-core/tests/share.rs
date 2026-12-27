@@ -76,15 +76,18 @@ fn a_share_carries_the_subtree_and_what_it_inherits_and_nothing_else() {
 fn only_the_holder_of_the_key_can_open_a_share() {
     let friend = Identity::generate();
     let link = link(Root::Folder, "shared");
-    let doc = link.seal(&owner().published(&link)).unwrap();
+    let author = Identity::generate();
+    let signer = author.signing_public().unwrap();
+    let doc = link.seal(&author, 7, &owner().published(&link)).unwrap();
     assert!(!doc.contains("private-k") && !doc.contains("example.com"));
 
     let sealed = link.key_for(&friend.public_key().unwrap()).unwrap();
-    let receive = |who: &Identity| Link::received(who, "s".into(), &sealed, "me@example.com".into(), &doc);
+    let receive = |who: &Identity| Link::received(who, "s".into(), &sealed, "me@example.com".into(), &signer, &doc);
     let (theirs, contents) = receive(&friend).unwrap().unwrap();
     assert!(theirs.kind == Root::Folder && theirs.root == "shared");
     assert!(contents == owner().published(&link));
     assert!(receive(&Identity::generate()).is_err());
+    assert_eq!(theirs.version, 7);
     assert_eq!(fingerprint(&friend.public_key().unwrap()).unwrap().len(), 24);
 }
 
@@ -569,4 +572,25 @@ fn where_a_key_came_from_survives_a_merge_with_an_older_device() {
     assert!(merged.keys[0].origin.is_empty());
     let merged = tosh_core::merge(&Data::default(), &Data::default(), &member).data;
     assert!(merged.keys[0].origin == ["s"]);
+}
+
+#[test]
+fn only_what_the_owner_signed_for_that_share_is_opened() {
+    let (author, other) = (Identity::generate(), Identity::generate());
+    let link = link(Root::Folder, "shared");
+    let signer = author.signing_public().unwrap();
+    let part = owner().published(&link);
+
+    // Signed by someone else who holds the share's key.
+    let forged = link.seal(&other, 1, &part).unwrap();
+    assert!(matches!(link.open(&signer, &forged), Err(tosh_core::Error::Unsigned)));
+
+    // Signed by the owner, but for a different share under the same key.
+    let moved = link.seal(&author, 1, &part).unwrap();
+    let mut elsewhere = link.clone();
+    elsewhere.id = "other".into();
+    assert!(matches!(elsewhere.open(&signer, &moved), Err(tosh_core::Error::Unsigned)));
+
+    let (version, contents) = link.open(&signer, &moved).unwrap();
+    assert!(version == 1 && contents == part);
 }

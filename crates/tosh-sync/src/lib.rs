@@ -19,7 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 use client::Client;
 pub use client::{Activity, check_url};
 pub use oidc::{Login, Session, begin_sign_in};
-pub use share::{Invite, InvitedHost, Member, Person, accept, decline, find_person, leave, members, remove_member, share};
+pub use share::{Invite, InvitedHost, Member, Person, accept, cancel_invite, decline, find_person, invite, leave, members, redeem, remove_member, share};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

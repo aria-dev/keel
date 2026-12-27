@@ -2,16 +2,19 @@
 //! accounts: members are found by the email their provider vouches for.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tosh_core::{Data, Identity, Link, Project, Root, fingerprint, new_id};
+use tosh_core::{Code, Contact, Data, Identity, Link, Offer, Project, Root, fingerprint, new_id};
 
 use crate::client::Client;
 use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
 
 const RECEIVED: &str = "Shared with me";
+/// Fixed, so that two devices creating it before syncing make one.
+const RECEIVED_ID: &str = "shared-with-me";
 
 #[derive(Deserialize)]
 struct Summary {
@@ -36,6 +39,12 @@ pub struct Person {
     pub public_key: String,
     #[serde(default)]
     pub fingerprint: String,
+    /// Their keys were confirmed with a code, and have not changed since.
+    #[serde(default)]
+    pub verified: bool,
+    /// Confirmed once, but the server now gives a different key.
+    #[serde(default)]
+    pub changed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +52,9 @@ pub struct Member {
     pub account: String,
     pub name: String,
     pub email: String,
+    /// Left by a code: what shows their keys are theirs.
+    #[serde(default, skip_serializing)]
+    pub proof: Option<String>,
 }
 
 /// A share offered to us and not yet accepted. Nothing of it is in the vault.
@@ -111,24 +123,41 @@ fn data(slot: &Slot) -> Result<Data, Error> {
     Ok(lock(slot).as_ref().ok_or(Error::Locked)?.data().clone())
 }
 
-/// This vault's key pair, made on first use, with the public half published.
-/// Returns the account's ID on the server.
-fn publish(slot: &Slot, client: &Client) -> Result<(Identity, String), Error> {
-    let identity = edit(slot, |d| d.identity.get_or_insert_with(Identity::generate).clone())?;
-    #[derive(Deserialize)]
-    struct Me {
-        account: String,
-    }
+/// Who we are on the server.
+#[derive(Deserialize)]
+struct Me {
+    account: String,
+    /// Not sent by a server from before invite codes.
+    #[serde(default)]
+    email: String,
+}
+
+/// This vault's keys, made on first use, with the public half of the one shares
+/// are sealed to published.
+fn publish(slot: &Slot, client: &Client) -> Result<(Identity, Me), Error> {
+    let identity = edit(slot, |d| {
+        let identity = d.identity.get_or_insert_with(Identity::generate);
+        identity.ensure_signing();
+        identity.clone()
+    })?;
     let body = json!({ "public_key": identity.public_key()? });
     let me: Me = parse(client.call("PUT", "/v1/me", Some(body))?)?;
-    Ok((identity, me.account))
+    Ok((identity, me))
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn refusal(message: impl Into<String>) -> Error {
+    Error::Server(message.into())
 }
 
 fn received_project(data: &mut Data) -> String {
     if let Some(project) = data.projects.iter().find(|p| p.name == RECEIVED) {
         return project.id.clone();
     }
-    let id = new_id();
+    let id = RECEIVED_ID.to_string();
     data.upsert_project(Project {
         id: id.clone(),
         name: RECEIVED.into(),
@@ -143,6 +172,9 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
         return;
     };
     let link = data.shares.remove(at);
+    if link.mine {
+        data.codes.retain(|c| c.root != link.root);
+    }
     if !link.mine {
         // If we deleted the shared item ourselves, what is left is kept.
         if data.has_root(&link) {
@@ -172,6 +204,11 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
 pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut Settings) -> Result<Outcome, Error> {
     let before = data(slot)?;
     let (identity, me) = publish(slot, client)?;
+        // First, as it can end a share that would otherwise be listed below.
+    let mut outcome = Outcome {
+        problems: confirm(slot, client, settings, &identity, &me)?,
+        ..Default::default()
+    };
     let mut listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
 
     // Gone from the server: ended by its owner, or we were removed.
@@ -192,9 +229,8 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
     // Known shares first: an item may have moved from one of them to a new one.
     let known = data(slot)?.shares;
     listed.sort_by_key(|s| !known.iter().any(|l| l.id == s.id));
-    let mut outcome = Outcome::default();
     for entry in &listed {
-        let updated = update(slot, client, settings, &identity, &me, entry);
+        let updated = update(slot, client, settings, &identity, &me.account, entry);
         if let Err(error) = updated.map(|invite| outcome.pending.extend(invite)) {
             let whose = if entry.mine { "you" } else { &entry.owner };
             let problem = format!("Share from {whose}: {error}.");
@@ -210,14 +246,22 @@ pub(crate) fn exchange(slot: &Slot, path: &Path, client: &Client, settings: &mut
     Ok(outcome)
 }
 
+/// The owner's keys, which a code must have confirmed.
+fn trusted(slot: &Slot, owner: &str) -> Result<Contact, Error> {
+    let contact = data(slot)?.contact(owner).cloned();
+    contact.ok_or_else(|| refusal(format!("ask {owner} for an invite code, and enter it with the key button at the top right")))
+}
+
 /// Opens a share this vault has not accepted, with the revision read.
-fn arrival(client: &Client, identity: &Identity, entry: &Summary) -> Result<Option<(Link, Data, u64)>, Error> {
+fn arrival(slot: &Slot, client: &Client, identity: &Identity, entry: &Summary) -> Result<Option<(Link, Data, u64)>, Error> {
+    let signer = trusted(slot, &entry.owner)?.signing;
     let remote: Document = parse(client.call("GET", &format!("/v1/shares/{}", entry.id), None)?)?;
     let arrived = Link::received(
         identity,
         entry.id.clone(),
         &entry.sealed_key,
         entry.owner.clone(),
+        &signer,
         &remote.doc,
     )?;
     Ok(arrived.map(|(link, contents)| (link, contents, remote.revision)))
@@ -255,7 +299,7 @@ fn update(
         if entry.mine {
             return Ok(None);
         }
-        let Some((link, contents, revision)) = arrival(client, identity, entry)? else {
+        let Some((link, contents, revision)) = arrival(slot, client, identity, entry)? else {
             return Ok(None);
         };
         let kind = link.kind;
@@ -274,16 +318,39 @@ fn update(
     }
 
     let remote: Document = parse(client.call("GET", &url, None)?)?;
-    let theirs = link.open(&remote.doc)?;
     if link.mine {
         // Only the owner writes, so there is nothing of anyone else's to take.
+        // One from before signing, or signed by a key we no longer have, is
+        // replaced. A damaged or newer one is reported instead.
+        let theirs = match link.open(&identity.signing_public()?, &remote.doc) {
+            Ok(found) => Some(found),
+            Err(tosh_core::Error::Unsigned) => None,
+            Err(error) => return Err(error.into()),
+        };
         let ours = data(slot)?.published(&link);
-        if ours != theirs {
-            let body = json!({ "base": remote.revision, "doc": link.seal(&ours)? });
+        let seen = theirs.as_ref().map_or(link.version, |(version, _)| link.version.max(*version));
+        let current = theirs.is_some_and(|(version, theirs)| version >= link.version && theirs == ours);
+        let version = if current {
+            Some(seen)
+        } else {
+            let body = json!({ "base": remote.revision, "doc": link.seal(identity, seen + 1, &ours)? });
             // Someone saved first, such as another of our devices: next time.
-            client.call("PUT", &url, Some(body))?;
+            client.call("PUT", &url, Some(body))?.map(|_| seen + 1)
+        };
+        if let Some(version) = version {
+            edit(slot, |d| {
+                if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
+                    saved.version = version;
+                }
+            })?;
         }
     } else {
+        let signer = trusted(slot, &link.owner)?.signing;
+        let (version, theirs) = link.open(&signer, &remote.doc)?;
+        if version < link.version {
+            return Err(refusal("the server sent an older copy than one already seen"));
+        }
+        link.version = version;
         // A share saved before the vault recorded what arrived: this device
         // may still have it.
         if link.base.is_none() {
@@ -313,7 +380,7 @@ pub fn accept(slot: &Slot, path: &Path, share: &str, revision: u64) -> Result<()
     let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
     let gone = || Error::Server("that share is no longer offered to you".into());
     let entry = listed.iter().find(|s| s.id == share && !s.mine).ok_or_else(gone)?;
-    let (link, contents, current) = arrival(&client, &identity, entry)?.ok_or_else(gone)?;
+    let (link, contents, current) = arrival(slot, &client, &identity, entry)?.ok_or_else(gone)?;
     if current != revision {
         return Err(Error::Server("it changed since you looked; check it again".into()));
     }
@@ -329,7 +396,7 @@ pub fn accept(slot: &Slot, path: &Path, share: &str, revision: u64) -> Result<()
 pub fn decline(slot: &Slot, path: &Path, share: &str) -> Result<(), Error> {
     crate::sync(slot, path)?;
     let (_, client) = account(slot, path)?;
-    let (_, me) = publish(slot, &client)?;
+    let me = publish(slot, &client)?.1.account;
     if data(slot)?.shares.iter().any(|l| l.id == share) {
         return Err(Error::Server("it was already accepted; leave it from the shared item".into()));
     }
@@ -361,10 +428,60 @@ pub fn find_person(slot: &Slot, path: &Path, email: &str) -> Result<Person, Erro
     let mut person: Person = parse(reply)
         .map_err(|_| Error::Server("more than one account uses that email".into()))?;
     person.fingerprint = fingerprint(&person.public_key)?;
+    let known = data(slot)?.contact(&person.email).cloned();
+    let known = known.filter(|c| c.account == person.account);
+    person.verified = known.as_ref().is_some_and(|c| c.encryption == person.public_key);
+    person.changed = known.is_some() && !person.verified;
     Ok(person)
 }
 
-/// Gives someone access to a group or host, sharing it first if need be.
+/// Our existing share of `root`, or `None` if it may be newly shared.
+fn shareable(vault: &Data, kind: Root, root: &str) -> Result<Option<Link>, Error> {
+    match vault.shares.iter().find(|l| l.root == root) {
+        Some(link) if link.mine => Ok(Some(link.clone())),
+        Some(link) => Err(refusal(format!("only {} can share this", link.owner))),
+        None => {
+            let candidate = Link::new(String::new(), kind, root.into(), String::new());
+            let contents = vault.extract(&candidate);
+            let mut items = contents.folders.iter().map(|f| &f.id).chain(contents.hosts.iter().map(|h| &h.id));
+            if items.any(|id| vault.is_received(id)) {
+                return Err(refusal("this includes something shared with you, which only its owner can share"));
+            }
+            if vault.overlaps_share(kind, root) {
+                return Err(refusal("part of this is already shared"));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Our share of `root`, made on the server if it is new.
+fn ensure_share(
+    slot: &Slot,
+    path: &Path,
+    client: &Client,
+    settings: &Settings,
+    identity: &Identity,
+    (kind, root): (Root, &str),
+) -> Result<Link, Error> {
+    let vault = data(slot)?;
+    if let Some(link) = shareable(&vault, kind, root)? {
+        return Ok(link);
+    }
+    let mut link = Link::new(new_id(), kind, root.into(), String::new());
+    link.version = 1;
+    let body = json!({
+        "id": link.id,
+        "sealed_key": link.key_for(&identity.public_key()?)?,
+        "doc": link.seal(identity, link.version, &vault.published(&link))?,
+    });
+    parse::<serde_json::Value>(client.call("POST", "/v1/shares", Some(body))?)?;
+    edit(slot, |d| d.shares.push(link.clone()))?;
+    save(lock(slot).as_ref().ok_or(Error::Locked)?, path, settings)?;
+    Ok(link)
+}
+
+/// Gives a confirmed contact access to a group or host.
 pub fn share(
     slot: &Slot,
     path: &Path,
@@ -376,47 +493,224 @@ pub fn share(
     crate::sync(slot, path)?;
     let (settings, client) = account(slot, path)?;
     let (identity, me) = publish(slot, &client)?;
-    if person.account == me {
-        return Err(Error::Server("that is your own account".into()));
+    if person.account == me.account {
+        return Err(refusal("that is your own account"));
     }
-    let vault = data(slot)?;
-    let link = match vault.shares.iter().find(|l| l.root == root) {
-        Some(link) if link.mine => link.clone(),
-        Some(link) => return Err(Error::Server(format!("only {} can share this", link.owner))),
-        None => {
-            let candidate = Link::new(String::new(), kind, root.into(), String::new());
-            let contents = vault.extract(&candidate);
-            let mut items = contents.folders.iter().map(|f| &f.id).chain(contents.hosts.iter().map(|h| &h.id));
-            if items.any(|id| vault.is_received(id)) {
-                return Err(Error::Server("this includes something shared with you, which only its owner can share".into()));
-            }
-            if vault.overlaps_share(kind, root) {
-                return Err(Error::Server("part of this is already shared".into()));
-            }
-            let link = Link::new(new_id(), kind, root.into(), String::new());
-            let contents = vault.published(&link);
-            let body = json!({
-                "id": link.id,
-                "sealed_key": link.key_for(&identity.public_key()?)?,
-                "doc": link.seal(&contents)?,
-            });
-            parse::<serde_json::Value>(client.call("POST", "/v1/shares", Some(body))?)?;
-            edit(slot, |d| d.shares.push(link.clone()))?;
-            save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
-            link
-        }
-    };
+    let contact = data(slot)?.contact(&person.email).filter(|c| c.account == person.account).cloned();
+    let contact = contact.ok_or_else(|| refusal("send them an invite code first"))?;
+    if contact.encryption != person.public_key {
+        return Err(refusal("their key has changed; send them a new invite code"));
+    }
+    let link = ensure_share(slot, path, &client, &settings, &identity, (kind, root))?;
     // `editor` is for a server not yet updated, which asks for it.
-    let body = json!({ "editor": false, "sealed_key": link.key_for(&person.public_key)? });
-    client.call("PUT", &format!("/v1/shares/{}/members/{}", link.id, person.account), Some(body))?;
+    let body = json!({ "editor": false, "sealed_key": link.key_for(&contact.encryption)? });
+    client.call("PUT", &format!("/v1/shares/{}/members/{}", link.id, contact.account), Some(body))?;
     crate::sync(slot, path)?;
     Ok(())
+}
+
+const OLD_SERVER: &str = "the sync server needs an update before invite codes work";
+const BAD_CODE: &str = "that code is not valid for your account: check you are signed in with the email it was \
+    made for. It may also have expired or been used";
+
+#[derive(Deserialize)]
+struct Held {
+    /// The owner's account.
+    owner: String,
+    share: String,
+    parcel: String,
+}
+
+/// Makes a one-time code for `email`, to be sent to them outside Tosh. They
+/// have the group or host as soon as they enter it.
+pub fn invite(slot: &Slot, path: &Path, kind: Root, root: &str, email: &str) -> Result<String, Error> {
+    crate::sync(slot, path)?;
+    let (settings, client) = account(slot, path)?;
+    let (identity, me) = publish(slot, &client)?;
+    let email = email.trim().to_lowercase();
+    if me.email.is_empty() {
+        return Err(refusal(OLD_SERVER));
+    }
+    if email.is_empty() || email == me.email.to_lowercase() {
+        return Err(refusal("enter the other person's email"));
+    }
+    let link = ensure_share(slot, path, &client, &settings, &identity, (kind, root))?;
+    let (code, text) = Code::new(&email, (&link.id, root), now())?;
+    let body = json!({
+        "id": code.id,
+        "share": link.id,
+        "email": email,
+        "parcel": code.parcel(&identity, &me.email, &link)?,
+    });
+    if let Err(error) = client.call("POST", "/v1/invites", Some(body)) {
+        end_if_unused(slot, &client, &settings, &link.id)?;
+        return Err(match error {
+            Error::NotFound => refusal(OLD_SERVER),
+            other => other,
+        });
+    }
+    // A new code for the same person and item replaces the old one.
+    let replaced = |c: &Code| c.email == code.email && c.root == code.root;
+    for old in data(slot)?.codes.iter().filter(|c| replaced(c)) {
+        withdraw(&client, &old.id)?;
+    }
+    edit(slot, |d| {
+        d.codes.retain(|c| !replaced(c));
+        d.codes.push(code.clone());
+    })?;
+    // Our other devices need the code to recognise who used it.
+    crate::sync(slot, path)?;
+    Ok(text.to_string())
+}
+
+fn withdraw(client: &Client, id: &str) -> Result<(), Error> {
+    match client.call("DELETE", &format!("/v1/invites/{id}"), None) {
+        // Already used, or lapsed.
+        Ok(_) | Err(Error::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Ends a share of ours that no one is in and no code leads to.
+fn end_if_unused(slot: &Slot, client: &Client, settings: &Settings, share: &str) -> Result<(), Error> {
+    let vault = data(slot)?;
+    let mine = vault.shares.iter().any(|l| l.id == share && l.mine);
+    if !mine || vault.codes.iter().any(|c| c.share == share) {
+        return Ok(());
+    }
+    let listed: Vec<Member> = parse(client.call("GET", &format!("/v1/shares/{share}/members"), None)?)?;
+    // The owner is one of them.
+    if listed.len() > 1 {
+        return Ok(());
+    }
+    client.call("DELETE", &format!("/v1/shares/{share}"), None)?;
+    edit(slot, |d| drop_link(d, share, settings.shares.get(share)))
+}
+
+/// Withdraws a code not yet used.
+pub fn cancel_invite(slot: &Slot, path: &Path, id: &str) -> Result<(), Error> {
+    // Another device may have made a code, or this one may have been used.
+    crate::sync(slot, path)?;
+    let (settings, client) = account(slot, path)?;
+    let Some(code) = data(slot)?.codes.iter().find(|c| c.id == id).cloned() else {
+        return Ok(());
+    };
+    withdraw(&client, id)?;
+    edit(slot, |d| d.codes.retain(|c| c.id != id))?;
+    end_if_unused(slot, &client, &settings, &code.share)?;
+    crate::sync(slot, path)?;
+    Ok(())
+}
+
+/// Uses a code: confirms its sender and adds what they shared. Returns their email.
+pub fn redeem(slot: &Slot, path: &Path, code: &str) -> Result<String, Error> {
+    let offer = Offer::read(code)?;
+    // Publishes our keys first.
+    crate::sync(slot, path)?;
+    let (settings, client) = account(slot, path)?;
+    let (identity, me) = publish(slot, &client)?;
+    let url = format!("/v1/invites/{}", offer.id()?);
+    let held: Held = parse(client.call("GET", &url, None).map_err(|e| match e {
+        Error::NotFound => refusal(BAD_CODE),
+        other => other,
+    })?)?;
+    let parcel = offer.open(&held.parcel)?;
+    if parcel.email.eq_ignore_ascii_case(&me.email) {
+        return Err(refusal("that is your own code; send it to the other person"));
+    }
+    if parcel.share != held.share || parcel.expires <= now() {
+        return Err(refusal(BAD_CODE));
+    }
+    // Whoever makes a code writes the email in it. The server must agree that
+    // the account and key behind the invite are that person's.
+    let sender = parcel.owner(&held.owner);
+    // With this client: another would renew the sign-in, and ours is saved below.
+    let found = client.call("POST", "/v1/people", Some(json!({ "email": sender.email })));
+    let person: Person = parse(found.map_err(|e| match e {
+        Error::NotFound => refusal(format!("{} is not known to the server", sender.email)),
+        other => other,
+    })?)?;
+    if person.account != sender.account || person.public_key != sender.encryption {
+        return Err(refusal(format!(
+            "that code does not come from {}; do not use it, and check with them",
+            sender.email
+        )));
+    }
+    // Kept first: should the answer be lost, the share is still recognised.
+    edit(slot, |d| d.pin(sender))?;
+    let body = json!({
+        "sealed_key": parcel.sealed_key(&identity)?,
+        "proof": offer.proof(&parcel, &identity, &me.account)?,
+    });
+    client.call("POST", &format!("{url}/redeem"), Some(body))?;
+    // Entering the code was the consent, so nothing further is asked.
+    if !data(slot)?.shares.iter().any(|l| l.id == held.share) {
+        let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
+        if let Some(entry) = listed.iter().find(|s| s.id == held.share && !s.mine)
+            && let Some((link, contents, _)) = arrival(slot, &client, &identity, entry)?
+        {
+            edit(slot, |d| add(d, link, &contents))??;
+            save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
+        }
+    }
+    // The share is in by now; a failure here is put right at the next sync.
+    let _ = crate::sync(slot, path);
+    Ok(parcel.email.clone())
+}
+
+/// Keeps the keys of those who have used our codes, and lapses the rest.
+/// Returns what went wrong.
+fn confirm(
+    slot: &Slot,
+    client: &Client,
+    settings: &Settings,
+    identity: &Identity,
+    me: &Me,
+) -> Result<Vec<String>, Error> {
+    let mut problems = Vec::new();
+    for code in data(slot)?.codes {
+        let url = format!("/v1/shares/{}/members", code.share);
+        let listed: Vec<Member> = match client.call("GET", &url, None) {
+            Ok(reply) => parse(reply)?,
+            // The share has ended.
+            Err(Error::NotFound) => {
+                edit(slot, |d| d.codes.retain(|c| c.id != code.id))?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut confirmed = None;
+        for member in listed.iter().filter(|m| m.email.eq_ignore_ascii_case(&code.email)) {
+            if let Some(proof) = &member.proof {
+                confirmed = confirmed.or(code.accept(identity, &me.email, &member.account, proof)?);
+            }
+        }
+        // Looked for before expiry: it may have been used while we were away.
+        let expired = confirmed.is_none() && code.expires <= now();
+        if confirmed.is_none() && !expired {
+            continue;
+        }
+        edit(slot, |d| {
+            confirmed.into_iter().for_each(|contact| d.pin(contact));
+            d.codes.retain(|c| c.id != code.id);
+        })?;
+        if expired {
+            let joined = listed.iter().any(|m| m.email.eq_ignore_ascii_case(&code.email));
+            problems.push(if joined {
+                format!("{} is in the share, but their keys could not be confirmed. Remove them and send a new code.", code.email)
+            } else {
+                format!("The invite code for {} expired unused.", code.email)
+            });
+            end_if_unused(slot, client, settings, &code.share)?;
+        }
+    }
+    Ok(problems)
 }
 
 /// The other people in one of our shares.
 pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Error> {
     let (_, client) = account(slot, path)?;
-    let (_, me) = publish(slot, &client)?;
+    let me = publish(slot, &client)?.1.account;
     let mut members: Vec<Member> = parse(client.call("GET", &format!("/v1/shares/{share}/members"), None)?)?;
     members.retain(|m| m.account != me);
     Ok(members)
@@ -425,8 +719,15 @@ pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Err
 /// Removes someone. With no one left, the item stops being shared.
 pub fn remove_member(slot: &Slot, path: &Path, share: &str, member: &str) -> Result<(), Error> {
     let (_, client) = account(slot, path)?;
+    // A code still out for them would let them back in.
+    let theirs = members(slot, path, share)?.into_iter().find(|m| m.account == member);
+    if let Some(theirs) = theirs {
+        edit(slot, |d| {
+            d.codes.retain(|c| !(c.share == share && c.email.eq_ignore_ascii_case(&theirs.email)));
+        })?;
+    }
     client.call("DELETE", &format!("/v1/shares/{share}/members/{member}"), None)?;
-    if members(slot, path, share)?.is_empty() {
+    if members(slot, path, share)?.is_empty() && !data(slot)?.codes.iter().any(|c| c.share == share) {
         leave(slot, path, share)?;
     }
     Ok(())
@@ -435,7 +736,7 @@ pub fn remove_member(slot: &Slot, path: &Path, share: &str, member: &str) -> Res
 /// Ends our own share for everyone, or gives up one we received.
 pub fn leave(slot: &Slot, path: &Path, share: &str) -> Result<(), Error> {
     let (mut settings, client) = account(slot, path)?;
-    let (_, me) = publish(slot, &client)?;
+    let me = publish(slot, &client)?.1.account;
     let mine = data(slot)?.shares.iter().any(|l| l.id == share && l.mine);
     let url = if mine {
         format!("/v1/shares/{share}")

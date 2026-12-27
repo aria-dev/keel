@@ -24,7 +24,8 @@
   import { contextMenu, SEPARATOR } from './menu.svelte.js';
   import { sync } from './sync.svelte.js';
 
-  let { tree, projectId, folderId = $bindable(), onopen, onedit, oneditgroup, onshare, onchanged } = $props();
+  // `shared` is the screen of what others share with us: nothing new starts at its top.
+  let { tree, projectId, shared = false, ownProject = projectId, folderId = $bindable(), onopen, onedit, oneditgroup, onshare, onchanged } = $props();
 
   let search = $state('');
   let notice = $state('');
@@ -169,8 +170,11 @@
     // The copy of a host shared with us is our own, but its address is still theirs: no group credentials.
     const received = tree.shares.some((s) => !s.mine && s.root === id);
     const auth = kind === 'key' ? { kind, key_id } : { kind: received && kind === 'inherit' ? 'auto' : kind };
+    // A copy of a host at the top of Shared is ours, so it goes to our project.
+    const moved = shared && !fields.folder_id ? { project_id: ownProject } : {};
+    if (moved.project_id === '') return say('Create a project first, to keep the copy in.');
     try {
-      await api.saveHost({ ...fields, id: null, label: `${label} copy`, auth });
+      await api.saveHost({ ...fields, ...moved, id: null, label: `${label} copy`, auth });
       await onchanged();
     } catch (e) {
       say(String(e));
@@ -225,11 +229,11 @@
     ];
   };
 
-  const viewItems = () => [
+  const viewItems = () => (shared && !folderId ? [] : [
     { label: 'New host', icon: Plus, disabled: !projectId, run: () => onedit({ folder_id: folderId }) },
     { label: 'New group', icon: FolderPlus, disabled: !projectId, run: () => newGroup() },
     { label: 'Import SSH config', icon: Import, disabled: !projectId, run: importConfig },
-  ];
+  ]);
 
   // Drag and drop, started from a card's handle.
   let dragged = $state(null); // { kind: 'host' | 'group', id }
@@ -347,11 +351,13 @@
       <Search size={16} />
       <input type="search" placeholder="Search hosts, then press Enter to connect" bind:value={search} spellcheck="false" />
     </form>
-    <div class="toolbar">
-      <button class="primary" disabled={!projectId} onclick={() => onedit({ folder_id: folderId })}><Plus size={15} />New host</button>
-      <button disabled={!projectId} onclick={() => newGroup()}><FolderPlus size={15} />New group</button>
-      <button disabled={!projectId} onclick={importConfig}><Import size={15} />Import SSH config</button>
-    </div>
+    {#if !shared || folderId}
+      <div class="toolbar">
+        <button class="primary" disabled={!projectId} onclick={() => onedit({ folder_id: folderId })}><Plus size={15} />New host</button>
+        <button disabled={!projectId} onclick={() => newGroup()}><FolderPlus size={15} />New group</button>
+        <button disabled={!projectId} onclick={importConfig}><Import size={15} />Import SSH config</button>
+      </div>
+    {/if}
   </div>
 
   <div class="body" {@attach contextMenu(viewItems)}>
@@ -362,7 +368,7 @@
           class="ghost"
           onclick={() => (folderId = null)}
           ondragover={(e) => dragged && e.preventDefault()}
-          ondrop={(e) => dropOnTrail(e, null)}>All hosts</button
+          ondrop={(e) => dropOnTrail(e, null)}>{shared ? 'Shared with you' : 'All hosts'}</button
         >
         {#each trail as f (f.id)}
           <ChevronRight size={14} /><button
@@ -428,7 +434,9 @@
     {:else if !groups.length}
       <div class="empty muted">
         <Server size={40} />
-        <p>{term ? 'No hosts match your search.' : projectId ? 'No hosts here yet.' : 'Create a project to begin.'}</p>
+        <p>
+          {term ? 'No hosts match your search.' : shared && !folderId ? 'Nothing is shared with you yet. Enter an invite code with the key button at the top right.' : projectId ? 'No hosts here yet.' : 'Create a project to begin.'}
+        </p>
       </div>
     {/if}
   </div>

@@ -1,12 +1,12 @@
 <script>
-  import { api } from './api.js';
+  import { api, DEFAULT_SERVER } from './api.js';
   import SignIn from './SignIn.svelte';
   import { confirm } from './dialog.svelte.js';
   import { loadStatus, sync, syncNow } from './sync.svelte.js';
 
   let { fingerprint, onchanged } = $props();
 
-  let server = $state(import.meta.env.VITE_TOSH_SERVER ?? '');
+  let server = $state(DEFAULT_SERVER);
   let token = $state('');
   let account = $state('');
   let password = $state('');

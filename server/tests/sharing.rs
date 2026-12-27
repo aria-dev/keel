@@ -1,5 +1,6 @@
 //! Who may do what with a share, against a stand-in OpenID Connect provider.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -52,7 +53,9 @@ impl Fixture {
                 .route("/keys", get(move || async move { keys })),
         );
 
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        static STARTED: AtomicU32 = AtomicU32::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let unique = format!("{nanos}-{}", STARTED.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().join(format!("tosh-sharing-{}-{unique}", std::process::id()));
         let (listener, server) = bind();
         let oidc = Oidc::new(issuer.clone(), "tosh".into(), None).unwrap();
@@ -313,6 +316,222 @@ fn a_verified_email_can_be_required_for_sharing() {
     assert_eq!(f.call(&ravi, "PUT", &member, access.clone()).0, 404);
     assert_eq!(f.call(&asha, "PUT", "/v1/me", key).0, 200);
     assert_eq!(f.call(&ravi, "PUT", &member, access).0, 204);
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+const SHARE: &str = "0123456789abcdef0123456789abcdef";
+
+fn new_share(f: &Fixture, owner: &str, id: &str) {
+    let body = json!({ "id": id, "sealed_key": "for-owner", "doc": "one" });
+    assert_eq!(f.call(owner, "POST", "/v1/shares", Some(body)).0, 200);
+}
+
+fn invite_id(n: usize) -> String {
+    format!("{n:032x}")
+}
+
+fn invite(f: &Fixture, who: &str, id: &str, share: &str, email: &str, parcel: &str) -> u16 {
+    let body = json!({ "id": id, "share": share, "email": email, "parcel": parcel });
+    f.call(who, "POST", "/v1/invites", Some(body)).0
+}
+
+fn redeem(f: &Fixture, who: &str, id: &str, key: &str, proof: &str) -> u16 {
+    let body = json!({ "sealed_key": key, "proof": proof });
+    f.call(who, "POST", &format!("/v1/invites/{id}/redeem"), Some(body)).0
+}
+
+fn read(f: &Fixture, who: &str, id: &str) -> (u16, Value) {
+    f.call(who, "GET", &format!("/v1/invites/{id}"), None)
+}
+
+fn member(f: &Fixture, owner: &str, account: &str) -> Value {
+    let (_, listed) = f.call(owner, "GET", &format!("/v1/shares/{SHARE}/members"), None);
+    let mine = listed.as_array().unwrap().iter().find(|m| m["account"] == account);
+    mine.cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn an_invite_is_for_one_email_and_works_once() {
+    let f = Fixture::new();
+    let owner = f.token("owner", Some("owner@example.com"));
+    let asha = f.token("asha", Some("Asha@Example.com"));
+    let stranger = f.token("stranger", Some("stranger@example.com"));
+    let owner_id = f.publish(&owner, "owner@example.com");
+    new_share(&f, &owner, SHARE);
+    let id = invite_id(1);
+
+    // Only the owner invites, and the invited need not exist yet.
+    assert_eq!(invite(&f, &stranger, &id, SHARE, "asha@example.com", "p"), 404);
+    assert_eq!(invite(&f, &owner, &id, SHARE, "asha@EXAMPLE.com", "parcel"), 204);
+    assert_eq!(invite(&f, &owner, &id, SHARE, "other@example.com", "p"), 409);
+
+    let expected = json!({ "owner": owner_id, "share": SHARE, "parcel": "parcel" });
+    assert_eq!(read(&f, &asha, &id), (200, expected));
+    assert_eq!(read(&f, &stranger, &id).0, 404);
+    assert_eq!(redeem(&f, &stranger, &id, "k", "p"), 404);
+    assert_eq!(read(&f, &asha, &invite_id(9)).0, 404);
+    assert_eq!(read(&f, &asha, "..%2Fusers").0, 404);
+    assert_eq!(read(&f, &f.token("none", None), &id).0, 404);
+
+    // A profile is needed first.
+    assert_eq!(redeem(&f, &asha, &id, "for-asha", "proof"), 404);
+    let asha_id = f.publish(&asha, "asha@example.com");
+    assert_eq!(redeem(&f, &asha, &id, "for-asha", "proof"), 204);
+    assert_eq!(redeem(&f, &asha, &id, "again", "proof"), 404);
+    assert_eq!(read(&f, &asha, &id).0, 404);
+
+    let entry = member(&f, &owner, &asha_id);
+    assert_eq!(entry["proof"], "proof");
+    assert_eq!(entry["editor"], false);
+    assert_eq!(entry.get("ssh_key"), None);
+    assert_eq!(f.call(&asha, "GET", "/v1/shares", None).1[0]["sealed_key"], "for-asha");
+    assert_eq!(member(&f, &owner, &owner_id).get("proof"), None);
+
+    // Their SSH key is theirs to set, and survives a new code or a new seal.
+    let key_path = format!("/v1/shares/{SHARE}/ssh-key");
+    let key = |k: &str| Some(json!({ "ssh_key": k }));
+    assert_eq!(f.call(&stranger, "PUT", &key_path, key("x")).0, 404);
+    assert_eq!(f.call(&asha, "PUT", &key_path, key("ssh-ed25519 AAA")).0, 204);
+    assert_eq!(member(&f, &owner, &owner_id).get("ssh_key"), None);
+    let again = invite_id(2);
+    assert_eq!(invite(&f, &owner, &again, SHARE, "asha@example.com", "p"), 204);
+    assert_eq!(redeem(&f, &asha, &again, "newer", "proof-2"), 204);
+    let entry = member(&f, &owner, &asha_id);
+    assert_eq!((&entry["proof"], &entry["ssh_key"]), (&json!("proof-2"), &json!("ssh-ed25519 AAA")));
+    let seat = format!("/v1/shares/{SHARE}/members/{asha_id}");
+    assert_eq!(f.call(&owner, "PUT", &seat, Some(json!({ "sealed_key": "resealed" }))).0, 204);
+    let entry = member(&f, &owner, &asha_id);
+    assert_eq!((&entry["proof"], &entry["ssh_key"]), (&json!("proof-2"), &json!("ssh-ed25519 AAA")));
+
+    // The owner cannot overwrite their own key with a code.
+    let own = invite_id(3);
+    assert_eq!(invite(&f, &owner, &own, SHARE, "owner@example.com", "p"), 204);
+    assert_eq!(redeem(&f, &owner, &own, "broken", "p"), 403);
+    assert_eq!(f.call(&owner, "GET", "/v1/shares", None).1[0]["sealed_key"], "for-owner");
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+#[test]
+fn invites_end_when_they_expire_or_are_withdrawn() {
+    let f = Fixture::new();
+    let owner = f.token("owner", Some("owner@example.com"));
+    let asha = f.token("asha", Some("asha@example.com"));
+    f.publish(&owner, "owner@example.com");
+    let asha_id = f.publish(&asha, "asha@example.com");
+    new_share(&f, &owner, SHARE);
+    let make = |n: usize, email: &str| assert_eq!(invite(&f, &owner, &invite_id(n), SHARE, email, "p"), 204);
+    let gone = |n: usize| assert_eq!(read(&f, &asha, &invite_id(n)).0, 404, "{n}");
+
+    // Seven days, by the server's clock.
+    make(1, "asha@example.com");
+    let file = f.dir.join("invites").join(format!("{}.json", invite_id(1)));
+    let age = |seconds: u64| {
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        saved["created"] = (now - seconds).into();
+        std::fs::write(&file, saved.to_string()).unwrap();
+    };
+    age(7 * 86400 - 60);
+    assert_eq!(read(&f, &asha, &invite_id(1)).0, 200);
+    age(7 * 86400);
+    assert_eq!(redeem(&f, &asha, &invite_id(1), "k", "p"), 404);
+    assert!(!file.exists());
+
+    // Withdrawn by the owner only.
+    make(2, "asha@example.com");
+    let path = format!("/v1/invites/{}", invite_id(2));
+    assert_eq!(f.call(&asha, "DELETE", &path, None).0, 404);
+    assert_eq!(f.call(&owner, "DELETE", &path, None).0, 204);
+    assert_eq!(f.call(&owner, "DELETE", &path, None).0, 404);
+    gone(2);
+
+    // Removing a member ends their invites, and no one else's.
+    make(3, "asha@example.com");
+    assert_eq!(redeem(&f, &asha, &invite_id(3), "k", "p"), 204);
+    make(4, "ASHA@example.com");
+    make(5, "ravi@example.com");
+    let seat = format!("/v1/shares/{SHARE}/members/{asha_id}");
+    assert_eq!(f.call(&asha, "DELETE", &format!("/v1/invites/{}", invite_id(4)), None).0, 403);
+    assert_eq!(f.call(&owner, "DELETE", &seat, None).0, 204);
+    gone(4);
+    assert!(f.dir.join("invites").join(format!("{}.json", invite_id(5))).exists());
+
+    // Deleting the share ends all of them.
+    make(6, "asha@example.com");
+    assert_eq!(f.call(&owner, "DELETE", &format!("/v1/shares/{SHARE}"), None).0, 204);
+    gone(6);
+    assert_eq!(std::fs::read_dir(f.dir.join("invites")).unwrap().count(), 0);
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+#[test]
+fn invites_are_limited_in_size_and_number() {
+    let f = Fixture::new();
+    let owner = f.token("owner", Some("owner@example.com"));
+    let asha = f.token("asha", Some("asha@example.com"));
+    f.publish(&owner, "owner@example.com");
+    f.publish(&asha, "asha@example.com");
+    new_share(&f, &owner, SHARE);
+    let id = invite_id(1);
+    let to = "asha@example.com";
+
+    assert_eq!(invite(&f, &owner, "../x", SHARE, to, "p"), 400);
+    assert_eq!(invite(&f, &owner, &id, SHARE, to, ""), 400);
+    assert_eq!(invite(&f, &owner, &id, SHARE, to, &"x".repeat(4097)), 413);
+    assert_eq!(invite(&f, &owner, &id, SHARE, to, &"x".repeat(4096)), 204);
+    assert_eq!(redeem(&f, &asha, &id, "k", &"x".repeat(1025)), 413);
+    assert_eq!(redeem(&f, &asha, &id, "k", &"x".repeat(1024)), 204);
+    let key_path = format!("/v1/shares/{SHARE}/ssh-key");
+    let key = |n: usize| Some(json!({ "ssh_key": "x".repeat(n) }));
+    assert_eq!(f.call(&asha, "PUT", &key_path, key(2049)).0, 413);
+    assert_eq!(f.call(&asha, "PUT", &key_path, key(2048)).0, 204);
+
+    for n in 100..150 {
+        assert_eq!(invite(&f, &owner, &invite_id(n), SHARE, to, "p"), 204);
+    }
+    assert_eq!(invite(&f, &owner, &invite_id(150), SHARE, to, "p"), 507);
+    assert_eq!(f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(100)), None).0, 204);
+    assert_eq!(invite(&f, &owner, &invite_id(150), SHARE, to, "p"), 204);
+
+    // A full share takes no one new through a code either.
+    let share_file = f.dir.join("shares").join(SHARE).join("share.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&share_file).unwrap()).unwrap();
+    for n in 0..48 {
+        saved["members"][format!("oidc-{n:032x}")] =
+            json!({ "name": "n", "email": "e", "editor": false, "sealed_key": "k" });
+    }
+    std::fs::write(&share_file, saved.to_string()).unwrap();
+    let ravi = f.token("ravi", Some("ravi@example.com"));
+    f.publish(&ravi, "ravi@example.com");
+    let last = invite_id(200);
+    assert_eq!(f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(101)), None).0, 204);
+    assert_eq!(invite(&f, &owner, &last, SHARE, "ravi@example.com", "p"), 204);
+    assert_eq!(redeem(&f, &ravi, &last, "k", "p"), 507);
+    assert_eq!(redeem(&f, &asha, &invite_id(102), "k", "p"), 204);
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+#[test]
+fn a_code_used_by_many_requests_at_once_works_once() {
+    let f = Fixture::new();
+    let owner = f.token("owner", Some("owner@example.com"));
+    let asha = f.token("asha", Some("asha@example.com"));
+    f.publish(&owner, "owner@example.com");
+    f.publish(&asha, "asha@example.com");
+    new_share(&f, &owner, SHARE);
+    let id = invite_id(1);
+    assert_eq!(invite(&f, &owner, &id, SHARE, "asha@example.com", "p"), 204);
+
+    let mut answers: Vec<u16> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..8).map(|_| scope.spawn(|| redeem(&f, &asha, &id, "k", "p"))).collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    answers.sort();
+    assert_eq!(answers, [204, 404, 404, 404, 404, 404, 404, 404]);
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }

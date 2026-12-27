@@ -5,17 +5,19 @@
   import Drawer from './Drawer.svelte';
 
   // `share` is this item's existing share, if it has one.
-  let { item, share, fingerprint, onclose, onchanged } = $props();
+  let { item, share, onclose, onchanged } = $props();
 
   let email = $state('');
-  let person = $state(null);
   let members = $state([]);
+  let waiting = $state([]);
+  let code = $state('');
+  let copied = $state(false);
   let error = $state('');
   let busy = $state(false);
 
   const theirs = $derived(share && !share.mine);
   const what = $derived(item.kind === 'folder' ? 'group' : 'host');
-  const action = $derived(theirs ? null : person ? 'Share' : 'Find');
+  const action = $derived(theirs || code ? null : 'Create invite code');
 
   async function run(work) {
     if (busy) return;
@@ -32,21 +34,16 @@
 
   async function load() {
     members = share?.mine ? await api.shareMembers(share.id) : [];
+    waiting = theirs ? [] : (await api.shareCodes()).filter((c) => c.root === item.id);
   }
   untrack(() => run(load));
 
   const submit = () =>
     run(async () => {
-      if (!person) {
-        const asked = email;
-        const found = await api.shareFind(asked);
-        // The field may have changed meanwhile, and must match who is shared with.
-        if (email === asked) person = found;
-        return;
-      }
-      await changing(() => api.shareAdd(item.kind, item.id, person));
-      person = null;
-      email = '';
+      await changing(async () => {
+        code = await api.shareInvite(item.kind, item.id, email);
+        copied = false;
+      });
     });
 
   /** Refreshes even after a failure, which can leave a change half made. */
@@ -64,6 +61,20 @@
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
+
+  async function copy() {
+    await navigator.clipboard.writeText(code);
+    copied = true;
+  }
+
+  async function cancel(pending) {
+    await run(async () => {
+      code = '';
+      await changing(() => api.shareCodeCancel(pending.id));
+    });
+  }
+
+  const day = (seconds) => new Date(seconds * 1000).toLocaleDateString();
 
   async function reset() {
     const detail = 'Your changes, including passwords and keys you set, are replaced, and anything you deleted comes back.';
@@ -104,16 +115,27 @@
 
     <label>
       Email
-      <input type="email" required bind:value={email} oninput={() => (person = null)} spellcheck="false" />
+      <input type="email" required bind:value={email} oninput={() => (code = '')} spellcheck="false" />
     </label>
 
-    {#if person}
-      <div class="person">
-        <strong>{person.name}</strong>
-        <span class="muted">{person.email}</span>
-        <span class="muted">Fingerprint <code>{person.fingerprint}</code></span>
-        <span class="muted">Check that it matches the one on their Sync screen.</span>
-      </div>
+    {#if code}
+      <label>Invite code
+        <input class="code" readonly value={code} onfocus={(e) => e.target.select()} />
+      </label>
+      <button type="button" class="primary" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
+      <p class="muted">
+        Send it to them yourself, outside Tosh. It works once, for 7 days, and only for {email}. They enter it with the key button at the top right, and the {what} opens for them.
+      </p>
+    {/if}
+
+    {#if waiting.length}
+      <h3>Codes not used yet</h3>
+      {#each waiting as pending (pending.id)}
+        <div class="member">
+          <span><strong>{pending.email}</strong><span class="muted">Code expires {day(pending.expires)}</span></span>
+          <button type="button" disabled={busy} onclick={() => cancel(pending)}>Cancel</button>
+        </div>
+      {/each}
     {/if}
 
     {#if members.length}
@@ -128,12 +150,11 @@
     {#if share}<button type="button" disabled={busy} onclick={leave}>Stop sharing</button>{/if}
   {/if}
 
-  {#if fingerprint}<p class="muted">Your fingerprint: <code>{fingerprint}</code></p>{/if}
 </Drawer>
 
 <style>
-  .person, .member > span { display: flex; flex-direction: column; min-width: 0; }
-  .person { gap: 4px; }
+  .member > span { display: flex; flex-direction: column; min-width: 0; }
   .member { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   p { margin: 0; }
+  .code { font-family: var(--mono, monospace); font-size: 13px; text-align: center; }
 </style>

@@ -1,14 +1,14 @@
 //! Sync commands. Tokens are stored encrypted and never sent to the UI.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{State, WebviewWindow};
 use tosh_core::Root;
 use tosh_ssh::Zeroizing;
-use tosh_sync::{Activity, Credential, Error, Member, Outcome, Person, Session, Status};
+use tosh_sync::{Activity, Credential, Error, Member, Outcome, Session, Status};
 
 use crate::AppState;
 use crate::vault::text;
@@ -35,21 +35,47 @@ fn credential<'a>(token: &'a str, session: &'a mut Option<Session>) -> Result<Cr
         .ok_or_else(|| Error::Server("sign in or enter a token first".into()))
 }
 
+/// The system's sign-in window on macOS, which closes itself when dropped.
+#[cfg(target_os = "macos")]
+fn show(window: &WebviewWindow, url: &str, cancelled: &Arc<AtomicBool>) -> Result<Option<crate::sign_in_window::Shown>, Error> {
+    let shown = crate::sign_in_window::open(window, url, Arc::clone(cancelled));
+    if shown.is_none() {
+        browse(url)?;
+    }
+    Ok(shown)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show(_: &WebviewWindow, url: &str, _: &Arc<AtomicBool>) -> Result<(), Error> {
+    browse(url)
+}
+
+fn browse(url: &str) -> Result<(), Error> {
+    webbrowser::open(url).map_err(|e| Error::Server(format!("cannot open the browser: {e}")))
+}
+
 /// Opens the provider's sign-in page and waits. If this device already syncs
 /// with an account, it renews that sign-in. Returns the account's name.
 #[tauri::command]
-pub(crate) async fn sync_sign_in(state: State<'_, AppState>, server: String) -> Reply<String> {
+pub(crate) async fn sync_sign_in(window: WebviewWindow, state: State<'_, AppState>, server: String) -> Reply<String> {
     let cancelled = Arc::clone(&state.sign_in_cancelled);
     cancelled.store(false, Ordering::Relaxed);
+    let app_window = window.clone();
     let session = tauri::async_runtime::spawn_blocking(move || {
         let login = tosh_sync::begin_sign_in(&server)?;
-        webbrowser::open(login.url()).map_err(|e| Error::Server(format!("cannot open the browser: {e}")))?;
+        // Held until sign-in ends: on macOS, dropping it closes the window.
+        #[cfg_attr(not(target_os = "macos"), allow(clippy::let_unit_value))]
+        let _page = show(&app_window, login.url(), &cancelled)?;
         login.finish(SIGN_IN_TIMEOUT, &cancelled)
     })
     .await
     .map_err(text)?
     .map_err(text)?;
     let name = session.name.clone();
+    // After a sign-in in the browser, bring the person back. Best effort: the
+    // system may only flash the window.
+    let _ = window.unminimize();
+    let _ = window.set_focus();
 
     let status = {
         let _turn = state.syncing.lock().await;
@@ -209,23 +235,55 @@ pub(crate) async fn sync_restore(
     Ok(())
 }
 
+/// Makes a one-time code to send someone outside Tosh.
 #[tauri::command]
-pub(crate) async fn share_find(state: State<'_, AppState>, email: String) -> Reply<Person> {
+pub(crate) async fn share_invite(
+    state: State<'_, AppState>,
+    kind: Root,
+    root: String,
+    email: String,
+) -> Reply<String> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::find_person(&vault, &path, &email))
+    exclusive(&state, move || tosh_sync::invite(&vault, &path, kind, &root, &email))
         .await?
         .map_err(text)
 }
 
+/// Enters someone's code. Returns their email.
 #[tauri::command]
-pub(crate) async fn share_add(
-    state: State<'_, AppState>,
-    kind: Root,
-    root: String,
-    person: Person,
-) -> Reply<()> {
+pub(crate) async fn share_redeem(state: State<'_, AppState>, code: String) -> Reply<String> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::share(&vault, &path, kind, &root, &person))
+    exclusive(&state, move || tosh_sync::redeem(&vault, &path, &code))
+        .await?
+        .map_err(text)
+}
+
+/// A code still unanswered. The secret in it stays in the vault.
+#[derive(Serialize)]
+pub(crate) struct Waiting {
+    id: String,
+    email: String,
+    root: String,
+    expires: u64,
+}
+
+#[tauri::command]
+pub(crate) fn share_codes(state: State<'_, AppState>) -> Reply<Vec<Waiting>> {
+    let guard = state.vault.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let vault = guard.as_ref().ok_or("the vault is locked")?;
+    let waiting = vault.data().codes.iter().map(|c| Waiting {
+        id: c.id.clone(),
+        email: c.email.clone(),
+        root: c.root.clone(),
+        expires: c.expires,
+    });
+    Ok(waiting.collect())
+}
+
+#[tauri::command]
+pub(crate) async fn share_code_cancel(state: State<'_, AppState>, id: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::cancel_invite(&vault, &path, &id))
         .await?
         .map_err(text)
 }

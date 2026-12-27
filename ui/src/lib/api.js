@@ -1,5 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 
+/** The hosted server; anyone self-hosting chooses their own at sign-in. */
+export const DEFAULT_SERVER = import.meta.env.VITE_TOSH_SERVER || '';
+
 export const api = {
   status: () => invoke('vault_status'),
   create: (password) => invoke('vault_create', { password }),
@@ -34,8 +37,10 @@ export const api = {
   syncStatus: () => invoke('sync_status'),
   syncConnect: (server, token, password, recordActivity) =>
     invoke('sync_connect', { server, token, password, recordActivity }),
-  shareFind: (email) => invoke('share_find', { email }),
-  shareAdd: (kind, root, person) => invoke('share_add', { kind, root, person }),
+  shareInvite: (kind, root, email) => invoke('share_invite', { kind, root, email }),
+  shareRedeem: (code) => invoke('share_redeem', { code }),
+  shareCodes: () => invoke('share_codes'),
+  shareCodeCancel: (id) => invoke('share_code_cancel', { id }),
   shareReset: (share, item) => invoke('share_reset', { share, item }),
   shareAllow: (host, address, port) => invoke('share_allow', { host, address, port }),
   shareMembers: (share) => invoke('share_members', { share }),

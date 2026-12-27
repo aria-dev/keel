@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 mod menu;
 mod sessions;
+#[cfg(target_os = "macos")]
+mod sign_in_window;
 mod sync;
 mod vault;
 
@@ -90,8 +92,10 @@ pub fn run(context: tauri::Context) {
             sync::sync_sign_out,
             sync::sync_sign_in,
             sync::sync_sign_in_cancel,
-            sync::share_find,
-            sync::share_add,
+            sync::share_invite,
+            sync::share_redeem,
+            sync::share_codes,
+            sync::share_code_cancel,
             sync::share_members,
             sync::share_remove,
             sync::share_accept,

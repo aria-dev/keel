@@ -10,11 +10,15 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Document, Member, Profile, Share};
+use crate::store::{Document, Invite, Member, Profile, Share, now};
 use crate::{App, FIELD_LIMIT, Saved, SignedIn, internal};
 
 const PUBLIC_KEY_LIMIT: usize = 64;
 const SHARES_PER_OWNER: usize = 200;
+const INVITES_PER_OWNER: usize = 50;
+const PARCEL_LIMIT: usize = 4 * 1024;
+const PROOF_LIMIT: usize = 1024;
+const SSH_KEY_LIMIT: usize = 2 * 1024;
 const MEMBERS_PER_SHARE: usize = 50;
 /// Disk for one owner's documents, their old versions and deleted copies.
 const BYTES_PER_OWNER: u64 = 256 * 1024 * 1024;
@@ -31,6 +35,10 @@ pub(crate) fn document_routes() -> Router<Arc<App>> {
 pub(crate) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/me", put(publish))
+        .route("/v1/invites", post(invite))
+        .route("/v1/invites/{id}", get(invitation).delete(withdraw))
+        .route("/v1/invites/{id}/redeem", post(redeem))
+        .route("/v1/shares/{id}/ssh-key", put(set_ssh_key))
         // A body, not a query string: addresses stay out of proxy logs.
         .route("/v1/people", post(find))
         .route("/v1/shares/{id}/members", get(members))
@@ -48,6 +56,7 @@ struct PublicKey {
 #[derive(Serialize)]
 struct Me {
     account: String,
+    email: String,
 }
 
 async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<PublicKey>) -> Reply<Json<Me>> {
@@ -59,13 +68,169 @@ async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<Pub
     let email = me.email.filter(|e| e.len() <= FIELD_LIMIT);
     let profile = Profile {
         public_key: body.public_key,
-        email: email.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        email: email.clone().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         name: me.name,
         email_verified: me.email_verified,
     };
     let _writing = app.writes.lock().await;
     app.store.save_profile(&me.id, &profile).map_err(internal)?;
-    Ok(Json(Me { account: me.id }))
+    Ok(Json(Me {
+        account: me.id,
+        email: profile.email,
+    }))
+}
+
+#[derive(Deserialize)]
+struct NewInvite {
+    id: String,
+    share: String,
+    email: String,
+    parcel: String,
+}
+
+async fn invite(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<NewInvite>) -> Reply<StatusCode> {
+    if !is_hex_id(&body.id) || body.email.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if body.email.len() > FIELD_LIMIT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    check_length(&body.parcel, PARCEL_LIMIT)?;
+    let _writing = app.writes.lock().await;
+    owned_by(&app, &body.share, &me)?;
+    if app.store.invite(&body.id).map_err(internal)?.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let open = app.store.invites().map_err(internal)?;
+    if open.iter().filter(|(_, i)| i.owner == me.id).count() >= INVITES_PER_OWNER {
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    let invite = Invite {
+        owner: me.id,
+        share: body.share,
+        email: body.email,
+        parcel: body.parcel,
+        created: now(),
+    };
+    app.store.save_invite(&body.id, &invite).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The invite and its share, if the caller is who it is for. Every other case
+/// gets the same answer.
+fn invited(app: &App, id: &str, me: &SignedIn) -> Reply<(Invite, Share)> {
+    if !is_hex_id(id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mine = me.email.as_deref().map(str::to_lowercase);
+    let invite = app
+        .store
+        .invite(id)
+        .map_err(internal)?
+        .filter(|i| mine == Some(i.email.to_lowercase()))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let share = app.store.share(&invite.share).map_err(internal)?;
+    share.map(|share| (invite, share)).ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Serialize)]
+struct Invitation {
+    owner: String,
+    share: String,
+    parcel: String,
+}
+
+async fn invitation(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<Json<Invitation>> {
+    // Reading may remove an expired one.
+    let _writing = app.writes.lock().await;
+    let (invite, _) = invited(&app, &id, &me)?;
+    Ok(Json(Invitation {
+        owner: invite.owner,
+        share: invite.share,
+        parcel: invite.parcel,
+    }))
+}
+
+#[derive(Deserialize)]
+struct Redemption {
+    sealed_key: String,
+    proof: String,
+}
+
+async fn redeem(
+    State(app): State<Arc<App>>,
+    me: SignedIn,
+    Path(id): Path<String>,
+    Json(body): Json<Redemption>,
+) -> Reply<StatusCode> {
+    check_sealed_key(&body.sealed_key)?;
+    check_length(&body.proof, PROOF_LIMIT)?;
+    // Held throughout, so that a code works once.
+    let _writing = app.writes.lock().await;
+    let (invite, mut share) = invited(&app, &id, &me)?;
+    // It would replace the key the owner reads their own share with.
+    if me.id == share.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if app.store.profile(&me.id).map_err(internal)?.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !share.members.contains_key(&me.id) && share.members.len() >= MEMBERS_PER_SHARE {
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    let member = Member {
+        ssh_key: share.members.get(&me.id).and_then(|m| m.ssh_key.clone()),
+        name: me.name,
+        email: me.email.unwrap_or_default(),
+        editor: false,
+        sealed_key: body.sealed_key,
+        proof: Some(body.proof),
+    };
+    share.members.insert(me.id, member);
+    app.store.save_share(&invite.share, &share).map_err(internal)?;
+    app.store.delete_invite(&id).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn withdraw(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<StatusCode> {
+    if !is_hex_id(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let _writing = app.writes.lock().await;
+    let invite = app.store.invite(&id).map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
+    owned_by(&app, &invite.share, &me)?;
+    app.store.delete_invite(&id).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SshKey {
+    ssh_key: String,
+}
+
+async fn set_ssh_key(
+    State(app): State<Arc<App>>,
+    me: SignedIn,
+    Path(id): Path<String>,
+    Json(body): Json<SshKey>,
+) -> Reply<StatusCode> {
+    check_length(&body.ssh_key, SSH_KEY_LIMIT)?;
+    let _writing = app.writes.lock().await;
+    let mut share = member_of(&app, &id, &me)?;
+    let mine = share.members.get_mut(&me.id).ok_or(StatusCode::NOT_FOUND)?;
+    mine.ssh_key = Some(body.ssh_key);
+    app.store.save_share(&id, &share).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes the open invites to share `id` which `which` picks.
+fn drop_invites(app: &App, id: &str, which: impl Fn(&Invite) -> bool) -> Reply<()> {
+    for (invite_id, invite) in app.store.invites().map_err(internal)? {
+        if invite.share == id && which(&invite) {
+            app.store.delete_invite(&invite_id).map_err(internal)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -133,6 +298,8 @@ async fn create(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<NewS
         email: me.email.unwrap_or_default(),
         editor: true,
         sealed_key: body.sealed_key,
+        proof: None,
+        ssh_key: None,
     };
     let share = Share {
         members: [(me.id.clone(), owner)].into(),
@@ -224,6 +391,8 @@ async fn upload(
 async fn remove(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<StatusCode> {
     let _writing = app.writes.lock().await;
     owned_by(&app, &id, &me)?;
+    // First: a share with no invites is better than invites with no share.
+    drop_invites(&app, &id, |_| true)?;
     app.store.delete_share(&id).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -234,6 +403,10 @@ struct Listed {
     name: String,
     email: String,
     editor: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_key: Option<String>,
 }
 
 async fn members(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<Json<Vec<Listed>>> {
@@ -244,6 +417,8 @@ async fn members(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<Strin
         account,
         name: m.name,
         email: m.email,
+        proof: m.proof,
+        ssh_key: m.ssh_key,
     });
     Ok(Json(listed.collect()))
 }
@@ -278,7 +453,10 @@ async fn set_member(
     if !share.members.contains_key(&account) && share.members.len() >= MEMBERS_PER_SHARE {
         return Err(StatusCode::INSUFFICIENT_STORAGE);
     }
+    let before = share.members.get(&account);
     let member = Member {
+        proof: before.and_then(|m| m.proof.clone()),
+        ssh_key: before.and_then(|m| m.ssh_key.clone()),
         name: profile.name,
         email: profile.email,
         editor: false,
@@ -300,7 +478,10 @@ async fn remove_member(
     if account == share.owner || (me.id != share.owner && me.id != account) {
         return Err(StatusCode::FORBIDDEN);
     }
-    share.members.remove(&account).ok_or(StatusCode::NOT_FOUND)?;
+    let gone = share.members.remove(&account).ok_or(StatusCode::NOT_FOUND)?;
+    // First: an invite left behind would let them straight back in.
+    let email = gone.email.to_lowercase();
+    drop_invites(&app, &id, |i| i.email.to_lowercase() == email)?;
     app.store.save_share(&id, &share).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -345,9 +526,13 @@ fn is_account(account: &str) -> bool {
 }
 
 fn check_sealed_key(key: &str) -> Reply<()> {
-    match key.len() {
+    check_length(key, FIELD_LIMIT)
+}
+
+fn check_length(value: &str, limit: usize) -> Reply<()> {
+    match value.len() {
         0 => Err(StatusCode::BAD_REQUEST),
-        n if n > FIELD_LIMIT => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        n if n > limit => Err(StatusCode::PAYLOAD_TOO_LARGE),
         _ => Ok(()),
     }
 }

@@ -58,6 +58,12 @@ never shared; each person signs in with their own. Only the owner's changes reac
 on your devices until you choose **Reset to shared**. When the owner changes an address or port, or
 adds a host, your password or key is not sent there until you allow it.
 
+To share, the owner enters the other person's email and sends them the **invite code** (such as
+`7KQ4M-XD2PA-9RHTW-C5N8E-J3FVB`) outside Tosh, for example by chat. They enter it with the key button at
+the top right, and the group or host opens under **Shared** at once. The code works once, lasts 7 days
+and only for that email. The owner's changes are signed, so the sync server cannot forge them or put
+back older ones, and arrive within about a minute. The sync server must be at least as new as the app.
+
 ## Snippets
 
 Save commands under Snippets. In a session, the Snippets button lists them: Paste types the command, Run also presses Enter.

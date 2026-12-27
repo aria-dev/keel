@@ -15,7 +15,7 @@ use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use sha2::{Digest, Sha256};
-use tosh_core::{Auth, Data, Folder, Host, Project, Root, SshKey, Vault, new_id};
+use tosh_core::{Auth, Contact, Data, Folder, Host, Project, Root, SshKey, Vault, new_id};
 use tosh_sync::{Credential, Error, Session, begin_sign_in};
 
 struct Provider {
@@ -263,6 +263,32 @@ impl Device {
     }
 }
 
+/// Each keeps the other's keys, as an invite code would leave them.
+fn introduce(owner: &Device, member: &Device) {
+    let person = |device: &Device| {
+        device.sync();
+        let identity = device.data().identity.unwrap();
+        (identity.public_key().unwrap(), identity.signing_public().unwrap())
+    };
+    let pin = |holder: &Device, about: &Device, email: &str| {
+        let (encryption, signing) = person(about);
+        let found = tosh_sync::find_person(&holder.slot, &holder.sync, email).unwrap();
+        holder
+            .update(|d| {
+                d.pin(Contact {
+                    email: email.into(),
+                    account: found.account.clone(),
+                    encryption: encryption.clone(),
+                    signing: signing.clone(),
+                })
+            })
+            .unwrap();
+        holder.sync();
+    };
+    pin(owner, member, "ben@example.com");
+    pin(member, owner, "asha@example.com");
+}
+
 fn host(id: &str, folder: &str) -> Host {
     Host {
         id: id.into(),
@@ -293,6 +319,7 @@ fn a_group_is_shared_followed_and_withdrawn() {
 
     let asha = Device::new(&dir, &provider, &server, "asha");
     let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     let group = |id: &str, parent: Option<&str>| Folder {
         id: id.into(),
         project_id: "work".into(),
@@ -410,6 +437,7 @@ fn a_share_cannot_claim_our_items_and_a_bad_one_does_not_hold_back_the_rest() {
 
     let asha = Device::new(&dir, &provider, &server, "asha");
     let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     let project = || Project {
         id: "work".into(),
         name: "Work".into(),
@@ -517,6 +545,7 @@ fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
 
     let asha = Device::new(&dir, &provider, &server, "asha");
     let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     let project = || Project {
         id: "work".into(),
         name: "Work".into(),
@@ -591,6 +620,7 @@ fn a_members_own_key_stays_theirs() {
 
     let asha = Device::new(&dir, &provider, &server, "asha");
     let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     asha.update(|d| {
         d.upsert_project(Project {
             id: "work".into(),
@@ -655,6 +685,7 @@ fn a_declined_share_is_not_offered_again_on_any_device() {
 
     let asha = Device::new(&dir, &provider, &server, "asha");
     let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     asha.update(|d| {
         d.upsert_project(Project {
             id: "work".into(),
@@ -723,7 +754,8 @@ fn shares_that_cannot_be_sent_for_want_of_an_email_count_as_unsynced() {
     serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
 
     let asha = Device::new(&dir, &provider, &server, "asha");
-    let _ben = Device::new(&dir, &provider, &server, "ben");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    introduce(&asha, &ben);
     let outcome = |who: &Device| {
         *provider.person.lock().unwrap() = "asha".into();
         tosh_sync::sync(&who.slot, &who.sync).unwrap()
@@ -754,6 +786,123 @@ fn shares_that_cannot_be_sent_for_want_of_an_email_count_as_unsynced() {
     let outcome = outcome(&asha);
     assert!(outcome.unsynced.iter().any(|p| p.contains("verified email")), "{:?}", outcome.unsynced);
     assert_eq!(outcome.problems, outcome.unsynced);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_invite_code_gives_its_share_at_once() {
+    let dir = std::env::temp_dir().join(format!("tosh-code-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+    let asha = Device::new(&dir, &provider, &server, "asha");
+    asha.update(|d| {
+        d.upsert_project(Project {
+            id: "work".into(),
+            name: "Work".into(),
+        });
+        d.upsert_folder(Folder {
+            id: "servers".into(),
+            project_id: "work".into(),
+            name: "servers".into(),
+            ..Default::default()
+        });
+        d.upsert_host(host("web", "servers"));
+    })
+    .unwrap();
+    let outcome = |device: &Device| tosh_sync::sync(&device.slot, &device.sync).unwrap();
+    let invite = |email: &str| tosh_sync::invite(&asha.slot, &asha.sync, Root::Folder, "servers", email);
+
+    // A code no one uses, once withdrawn, leaves nothing shared.
+    invite("nobody@example.com").unwrap();
+    let id = asha.data().codes[0].id.clone();
+    tosh_sync::cancel_invite(&asha.slot, &asha.sync, &id).unwrap();
+    assert!(asha.data().codes.is_empty() && asha.data().shares.is_empty());
+
+    // Made before the other person has ever signed in.
+    assert!(invite("asha@example.com").is_err());
+    let code = invite("Ben@example.com").unwrap();
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    let cara = Device::new(&dir, &provider, &server, "cara");
+    assert!(tosh_sync::redeem(&cara.slot, &cara.sync, &code).is_err(), "it is not for her");
+
+    // The owner does nothing further, and Ben is asked nothing.
+    assert_eq!(tosh_sync::redeem(&ben.slot, &ben.sync, &code).unwrap(), "asha@example.com");
+    assert_eq!(ben.labels(), ["web"]);
+    let after = outcome(&ben);
+    assert!(after.pending.is_empty() && after.problems.is_empty(), "{:?}", after.problems);
+    assert!(tosh_sync::redeem(&ben.slot, &ben.sync, &code).is_err(), "a code works once");
+
+    // The owner learns Ben's keys whenever she next syncs.
+    assert!(outcome(&asha).problems.is_empty());
+    assert!(asha.data().codes.is_empty());
+    let signing = ben.data().identity.unwrap().signing_public().unwrap();
+    assert_eq!(asha.data().contact("ben@example.com").unwrap().signing, signing);
+
+    asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
+    asha.sync();
+    ben.sync();
+    assert_eq!(ben.labels(), ["web", "late"]);
+
+    // An owner signing with another key than the code gave is refused.
+    let other = cara.data().identity.unwrap().signing_public().unwrap();
+    ben.update(|d| {
+        let mut owner = d.contact("asha@example.com").unwrap().clone();
+        owner.signing = other.clone();
+        d.pin(owner);
+    })
+    .unwrap();
+    asha.update(|d| d.upsert_host(host("later", "servers"))).unwrap();
+    asha.sync();
+    let refused = outcome(&ben);
+    assert!(refused.problems[0].contains("not signed"), "{:?}", refused.problems);
+    assert_eq!(ben.labels(), ["web", "late"]);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_code_claiming_to_be_someone_else_is_refused() {
+    let dir = std::env::temp_dir().join(format!("tosh-claim-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = provider(&runtime);
+    let oidc = tosh_server::Oidc::new(provider.issuer.clone(), "tosh".into(), None).unwrap();
+    let store = tosh_server::Store::new(dir.join("server")).unwrap();
+    let (listener, server) = bind(&runtime);
+    serve(&runtime, listener, tosh_server::router(store, Some(oidc)));
+    let _asha = Device::new(&dir, &provider, &server, "asha");
+    let ben = Device::new(&dir, &provider, &server, "ben");
+    let mallory = Device::new(&dir, &provider, &server, "mallory");
+
+    // Mallory's own share and code, with Asha's email written in the parcel.
+    let identity = mallory.data().identity.unwrap();
+    let link = tosh_core::Link::new(new_id(), Root::Folder, "g".into(), String::new());
+    let (code, text) = tosh_core::Code::new("ben@example.com", (&link.id, "g"), 4_000_000_000).unwrap();
+    let tokens: serde_json::Value = serde_json::from_str(&provider.tokens("mallory")).unwrap();
+    let post = |path: &str, body: serde_json::Value| {
+        ureq::post(format!("{server}{path}"))
+            .header("authorization", format!("Bearer {}", tokens["access_token"].as_str().unwrap()))
+            .header("content-type", "application/json")
+            .send(body.to_string())
+            .unwrap();
+    };
+    let sealed_key = link.key_for(&identity.public_key().unwrap()).unwrap();
+    post("/v1/shares", serde_json::json!({ "id": link.id, "sealed_key": sealed_key, "doc": "x" }));
+    let parcel = code.parcel(&identity, "asha@example.com", &link).unwrap();
+    post(
+        "/v1/invites",
+        serde_json::json!({ "id": code.id, "share": link.id, "email": "ben@example.com", "parcel": parcel }),
+    );
+
+    let refused = tosh_sync::redeem(&ben.slot, &ben.sync, &text).unwrap_err().to_string();
+    assert!(refused.contains("does not come from"), "{refused}");
+    assert!(ben.data().contacts.is_empty() && ben.data().shares.is_empty());
 
     std::fs::remove_dir_all(dir).unwrap();
 }

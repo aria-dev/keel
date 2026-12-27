@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{Auth, Data, SshKey};
+use crate::{Auth, Data, Identity, SshKey};
 
 pub struct Merged {
     pub data: Data,
@@ -31,12 +31,31 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
         ),
         snippets: list(&base.snippets, &ours.snippets, &theirs.snippets, |s| s.id.clone(), n),
         // Theirs is the server's: keep the one already published.
-        identity: theirs.identity.clone().or_else(|| ours.identity.clone()),
+        identity: identity(ours, theirs),
         shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
+        contacts: list(&base.contacts, &ours.contacts, &theirs.contacts, |c| c.email.clone(), n),
+        codes: list(&base.codes, &ours.codes, &theirs.codes, |c| c.id.clone(), n),
     };
+    // Whichever device saw the newer version, an older one is refused from now.
+    for link in &mut data.shares {
+        let seen = ours.shares.iter().chain(&theirs.shares).filter(|l| l.id == link.id);
+        link.version = seen.map(|l| l.version).fold(link.version, u64::max);
+    }
     keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);
     Merged { data, conflicts }
+}
+
+/// Theirs is the server's: keep the one already published. A signing key added
+/// to it on this device is not yet there, so is carried over.
+fn identity(ours: &Data, theirs: &Data) -> Option<Identity> {
+    let Some(mut chosen) = theirs.identity.clone() else {
+        return ours.identity.clone();
+    };
+    if let Some(ours) = &ours.identity {
+        chosen.take_signing(ours);
+    }
+    Some(chosen)
 }
 
 /// For two vaults that were never synced: treats projects with the same name as
@@ -235,6 +254,25 @@ mod tests {
             .iter()
             .map(|s| format!("{}={}", s.id, s.command))
             .collect()
+    }
+
+    #[test]
+    fn a_new_signing_key_survives_the_server_copy_without_one() {
+        let new = Identity::generate();
+        let mut old = new.clone();
+        old.forget_signing();
+        let data = |identity: &Identity| Data {
+            identity: Some(identity.clone()),
+            ..Default::default()
+        };
+        let merged = merge(&data(&old), &data(&new), &data(&old)).data.identity.unwrap();
+        assert!(merged == new);
+
+        // Once the server has one, every device takes that.
+        let mut other = old.clone();
+        assert!(other.ensure_signing());
+        let merged = merge(&data(&old), &data(&new), &data(&other)).data.identity.unwrap();
+        assert!(merged == other);
     }
 
     #[test]
