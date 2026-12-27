@@ -230,6 +230,59 @@ pub(crate) async fn share_add(
         .map_err(text)
 }
 
+/// Makes a one-time code to send someone outside Tosh.
+#[tauri::command]
+pub(crate) async fn share_invite(
+    state: State<'_, AppState>,
+    kind: Root,
+    root: String,
+    person: Person,
+) -> Reply<String> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::invite(&vault, &path, kind, &root, &person))
+        .await?
+        .map_err(text)
+}
+
+/// Enters someone's code. Returns their email.
+#[tauri::command]
+pub(crate) async fn share_redeem(state: State<'_, AppState>, code: String) -> Reply<String> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::redeem(&vault, &path, &code))
+        .await?
+        .map_err(text)
+}
+
+/// A code still unanswered. The secret in it stays in the vault.
+#[derive(Serialize)]
+pub(crate) struct Waiting {
+    id: String,
+    email: String,
+    root: String,
+    expires: u64,
+}
+
+#[tauri::command]
+pub(crate) fn share_codes(state: State<'_, AppState>) -> Reply<Vec<Waiting>> {
+    let guard = state.vault.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let vault = guard.as_ref().ok_or("the vault is locked")?;
+    let waiting = vault.data().codes.iter().map(|c| Waiting {
+        id: c.id.clone(),
+        email: c.email.clone(),
+        root: c.root.clone(),
+        expires: c.expires,
+    });
+    Ok(waiting.collect())
+}
+
+#[tauri::command]
+pub(crate) async fn share_code_cancel(state: State<'_, AppState>, id: String) -> Reply<()> {
+    let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
+    exclusive(&state, move || tosh_sync::cancel_invite(&vault, &path, &id))
+        .await?
+        .map_err(text)
+}
+
 #[tauri::command]
 pub(crate) async fn share_members(state: State<'_, AppState>, share: String) -> Reply<Vec<Member>> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());

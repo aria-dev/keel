@@ -10,12 +10,15 @@
   let email = $state('');
   let person = $state(null);
   let members = $state([]);
+  let waiting = $state([]);
+  let code = $state('');
+  let copied = $state(false);
   let error = $state('');
   let busy = $state(false);
 
   const theirs = $derived(share && !share.mine);
   const what = $derived(item.kind === 'folder' ? 'group' : 'host');
-  const action = $derived(theirs ? null : person ? 'Share' : 'Find');
+  const action = $derived(theirs ? null : !person ? 'Find' : person.verified ? 'Share' : 'Create invite code');
 
   async function run(work) {
     if (busy) return;
@@ -32,6 +35,7 @@
 
   async function load() {
     members = share?.mine ? await api.shareMembers(share.id) : [];
+    waiting = theirs ? [] : (await api.shareCodes()).filter((c) => c.root === item.id);
   }
   untrack(() => run(load));
 
@@ -42,6 +46,13 @@
         const found = await api.shareFind(asked);
         // The field may have changed meanwhile, and must match who is shared with.
         if (email === asked) person = found;
+        code = '';
+        return;
+      }
+      if (!person.verified) {
+        code = await api.shareInvite(item.kind, item.id, person);
+        copied = false;
+        await load();
         return;
       }
       await changing(() => api.shareAdd(item.kind, item.id, person));
@@ -64,6 +75,21 @@
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
+
+  async function copy() {
+    await navigator.clipboard.writeText(code);
+    copied = true;
+  }
+
+  async function cancel(pending) {
+    await run(async () => {
+      await api.shareCodeCancel(pending.id);
+      code = '';
+      await load();
+    });
+  }
+
+  const day = (seconds) => new Date(seconds * 1000).toLocaleDateString();
 
   async function reset() {
     const detail = 'Your changes, including passwords and keys you set, are replaced, and anything you deleted comes back.';
@@ -104,16 +130,39 @@
 
     <label>
       Email
-      <input type="email" required bind:value={email} oninput={() => (person = null)} spellcheck="false" />
+      <input type="email" required bind:value={email} oninput={() => { person = null; code = ''; }} spellcheck="false" />
     </label>
 
     {#if person}
       <div class="person">
         <strong>{person.name}</strong>
         <span class="muted">{person.email}</span>
-        <span class="muted">Fingerprint <code>{person.fingerprint}</code></span>
-        <span class="muted">Check that it matches the one on their Sync screen.</span>
+        {#if person.verified}
+          <span class="muted">Confirmed with an invite code.</span>
+        {:else if person.changed}
+          <span class="error">Their key has changed since you confirmed it. Make sure it is really them, then send a new code.</span>
+        {:else}
+          <span class="muted">Not confirmed yet. Create a code and send it to them yourself, outside Tosh.</span>
+        {/if}
       </div>
+    {/if}
+
+    {#if code}
+      <label>Invite code
+        <textarea readonly rows="4" value={code} onfocus={(e) => e.target.select()}></textarea>
+      </label>
+      <button type="button" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
+      <p class="muted">Works once, for 7 days, and only for them. They enter it under Sync; the {what} is then shared with them.</p>
+    {/if}
+
+    {#if waiting.length}
+      <h3>Waiting for an answer</h3>
+      {#each waiting as pending (pending.id)}
+        <div class="member">
+          <span><strong>{pending.email}</strong><span class="muted">Code expires {day(pending.expires)}</span></span>
+          <button type="button" disabled={busy} onclick={() => cancel(pending)}>Cancel</button>
+        </div>
+      {/each}
     {/if}
 
     {#if members.length}
@@ -136,4 +185,5 @@
   .person { gap: 4px; }
   .member { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   p { margin: 0; }
+  textarea { resize: vertical; overflow-wrap: anywhere; font-family: var(--mono, monospace); font-size: 12px; }
 </style>

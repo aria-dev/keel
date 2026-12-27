@@ -316,3 +316,33 @@ fn a_verified_email_can_be_required_for_sharing() {
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }
+
+#[test]
+fn an_answer_reaches_only_the_account_it_is_for() {
+    let f = Fixture::new();
+    let owner = f.token("owner", Some("owner@example.com"));
+    let member = f.token("member", Some("member@example.com"));
+    let owner_id = f.publish(&owner, "owner@example.com");
+    let member_id = f.publish(&member, "member@example.com");
+
+    let answer = |to: &str, text: &str| Some(json!({ "to": to, "reply": text }));
+    assert_eq!(f.call(&member, "POST", "/v1/replies", answer(&owner_id, "one")).0, 204);
+    // One per sender: a second replaces the first.
+    assert_eq!(f.call(&member, "POST", "/v1/replies", answer(&owner_id, "two")).0, 204);
+    let waiting = json!([{ "from": member_id, "reply": "two" }]);
+    assert_eq!(f.call(&owner, "GET", "/v1/replies", None), (200, waiting.clone()));
+    assert_eq!(f.call(&member, "GET", "/v1/replies", None), (200, json!([])));
+
+    // Only the recipient can remove it.
+    let path = format!("/v1/replies/{member_id}");
+    assert_eq!(f.call(&member, "DELETE", &path, None).0, 204);
+    assert_eq!(f.call(&owner, "GET", "/v1/replies", None), (200, waiting));
+    assert_eq!(f.call(&owner, "DELETE", &path, None).0, 204);
+    assert_eq!(f.call(&owner, "GET", "/v1/replies", None), (200, json!([])));
+
+    assert_eq!(f.call(&member, "POST", "/v1/replies", answer("oidc-nobody", "x")).0, 404);
+    assert_eq!(f.call(&member, "POST", "/v1/replies", answer("../../shares", "x")).0, 404);
+    assert_eq!(f.call(&owner, "DELETE", "/v1/replies/..%2Fprofile.json", None).0, 404);
+    let long = "x".repeat(2000);
+    assert_eq!(f.call(&member, "POST", "/v1/replies", answer(&owner_id, &long)).0, 413);
+}

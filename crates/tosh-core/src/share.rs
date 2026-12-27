@@ -16,17 +16,21 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::{self, Key, Sealed};
 use crate::vault::decode_data;
-use crate::{Auth, Data, Error, Folder, Host, Result, SshKey, new_id};
+use crate::{Auth, Data, Error, Folder, Host, Result, SshKey, new_id, trust};
 
 /// A person's key pair, kept inside their vault so all their devices have it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Identity {
     secret: String,
+    /// Added later, so an older identity has none until it is next used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing: Option<String>,
 }
 
 impl Zeroize for Identity {
     fn zeroize(&mut self) {
         self.secret.zeroize();
+        self.signing.zeroize();
     }
 }
 
@@ -64,6 +68,10 @@ pub struct Link {
     /// owner chooses the address, so a change to it has to be allowed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted: BTreeMap<String, Endpoint>,
+    /// The newest version of the owner's document seen or sent. An older one
+    /// is refused, so the server cannot put back what was replaced.
+    #[serde(default)]
+    pub version: u64,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +94,7 @@ impl Drop for Link {
 
 impl ZeroizeOnDrop for Link {}
 
-fn bytes32(text: &str) -> Result<[u8; 32]> {
+pub(crate) fn bytes32(text: &str) -> Result<[u8; 32]> {
     // Often a secret key, so the working copy is wiped.
     let bytes = Zeroizing::new(crypto::decode(text)?);
     bytes.as_slice().try_into().map_err(|_| Error::Corrupt)
@@ -94,9 +102,24 @@ fn bytes32(text: &str) -> Result<[u8; 32]> {
 
 impl Identity {
     pub fn generate() -> Self {
+        let random = || BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref());
         Self {
-            secret: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
+            secret: random(),
+            signing: Some(random()),
         }
+    }
+
+    pub(crate) fn signing_seed(&self) -> Option<&str> {
+        self.signing.as_deref()
+    }
+
+    /// Gives an older identity its signing key. `true` if it did.
+    pub fn ensure_signing(&mut self) -> bool {
+        let missing = self.signing.is_none();
+        if missing {
+            self.signing = Self::generate().signing.clone();
+        }
+        missing
     }
 
     fn secret_key(&self) -> Result<SecretKey> {
@@ -127,6 +150,7 @@ impl Link {
             key: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
             base: None,
             trusted: BTreeMap::new(),
+            version: 0,
         }
     }
 
@@ -137,6 +161,7 @@ impl Link {
         id: String,
         sealed_key: &str,
         owner: String,
+        signer: &str,
         doc: &str,
     ) -> Result<Option<(Self, Data)>> {
         let key = Zeroizing::new(
@@ -154,8 +179,10 @@ impl Link {
             key: BASE64.encode(&key),
             base: None,
             trusted: BTreeMap::new(),
+            version: 0,
         };
-        let mut contents = link.open(doc)?;
+        let (version, mut contents) = link.open(signer, doc)?;
+        link.version = version;
         // Whatever the sender put in it, no secret of theirs is taken.
         contents.without_secrets();
         // A shared group is the one without a parent; a shared host has no group.
@@ -182,16 +209,58 @@ impl Link {
         Ok(Zeroizing::new(bytes32(&self.key)?))
     }
 
-    pub fn seal(&self, contents: &Data) -> Result<String> {
-        let plain = Zeroizing::new(serde_json::to_vec(contents).map_err(|_| Error::Corrupt)?);
+    /// The document to upload: `contents` as `version`, signed by `identity`.
+    pub fn seal(&self, identity: &Identity, version: u64, contents: &Data) -> Result<String> {
+        let data = serde_json::to_string(contents).map_err(|_| Error::Corrupt)?;
+        let body = Zeroizing::new(
+            serde_json::to_string(&Body {
+                share: self.id.clone(),
+                version,
+                data,
+            })
+            .map_err(|_| Error::Corrupt)?,
+        );
+        let signed = Signed {
+            signature: identity.sign(&message(&body))?,
+            body: body.to_string(),
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&signed).map_err(|_| Error::Corrupt)?);
         serde_json::to_string(&crypto::seal(&self.data_key()?, &plain)?).map_err(|_| Error::Corrupt)
     }
 
-    pub fn open(&self, text: &str) -> Result<Data> {
+    /// The version and contents of a document, if `signer` signed it for this
+    /// share. Anyone holding the share's key could have encrypted it.
+    pub fn open(&self, signer: &str, text: &str) -> Result<(u64, Data)> {
         let sealed: Sealed = serde_json::from_str(text).map_err(|_| Error::Corrupt)?;
         let plain = crypto::open(&self.data_key()?, &sealed)?;
-        decode_data(&plain)
+        let signed: Signed = serde_json::from_slice(&plain).map_err(|_| Error::Unsigned)?;
+        if !trust::verified(signer, &message(&signed.body), &signed.signature) {
+            return Err(Error::Unsigned);
+        }
+        let body: Body = serde_json::from_str(&signed.body).map_err(|_| Error::Corrupt)?;
+        if body.share != self.id {
+            return Err(Error::Unsigned);
+        }
+        Ok((body.version, decode_data(body.data.as_bytes())?))
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    body: String,
+    signature: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Body {
+    share: String,
+    version: u64,
+    data: String,
+}
+
+/// What is signed, set apart from anything else the key might ever sign.
+fn message(body: &str) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new([b"tosh-share-v1\0".as_slice(), body.as_bytes()].concat())
 }
 
 impl Data {
@@ -829,7 +898,14 @@ mod tests {
             r#"{"id":"i","name":"n","private_key":"s","passphrase":"p","public_key":"q"}"#,
             r#"{"id":"i","name":"n","private_key":"","passphrase":null,"public_key":"q"}"#,
         );
-        check(Identity { secret: "s".into() }, r#"{"secret":"s"}"#, r#"{"secret":""}"#);
+        check(
+            Identity {
+                secret: "s".into(),
+                signing: Some("g".into()),
+            },
+            r#"{"secret":"s","signing":"g"}"#,
+            r#"{"secret":""}"#,
+        );
         let mut link = Link::new("i".into(), Root::Host, "r".into(), "o".into());
         link.zeroize();
         assert!(link.key.is_empty());

@@ -2,10 +2,10 @@ use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::{Error, Identity, Link, Result, crypto};
+use crate::{Code, Contact, Error, Identity, Link, Result, crypto};
 
 /// Version of the vault contents written by this build.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
@@ -26,6 +26,12 @@ pub struct Data {
     pub identity: Option<Identity>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Link>,
+    /// People whose keys an invite code confirmed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<Contact>,
+    /// Codes we made which are still unanswered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<Code>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

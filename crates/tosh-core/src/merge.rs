@@ -33,7 +33,14 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
         // Theirs is the server's: keep the one already published.
         identity: theirs.identity.clone().or_else(|| ours.identity.clone()),
         shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
+        contacts: list(&base.contacts, &ours.contacts, &theirs.contacts, |c| c.email.clone(), n),
+        codes: list(&base.codes, &ours.codes, &theirs.codes, |c| c.id.clone(), n),
     };
+    // Whichever device saw the newer version, an older one is refused from now.
+    for link in &mut data.shares {
+        let seen = ours.shares.iter().chain(&theirs.shares).filter(|l| l.id == link.id);
+        link.version = seen.map(|l| l.version).fold(link.version, u64::max);
+    }
     keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);
     Merged { data, conflicts }

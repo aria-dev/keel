@@ -15,6 +15,10 @@ use crate::{App, FIELD_LIMIT, Saved, SignedIn, internal};
 
 const PUBLIC_KEY_LIMIT: usize = 64;
 const SHARES_PER_OWNER: usize = 200;
+/// Unread answers to invite codes one account may hold, one per sender.
+const REPLIES_PER_ACCOUNT: usize = 50;
+/// An answer is three keys and an ID.
+const REPLY_LIMIT: usize = 1024;
 const MEMBERS_PER_SHARE: usize = 50;
 /// Disk for one owner's documents, their old versions and deleted copies.
 const BYTES_PER_OWNER: u64 = 256 * 1024 * 1024;
@@ -31,6 +35,8 @@ pub(crate) fn document_routes() -> Router<Arc<App>> {
 pub(crate) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/me", put(publish))
+        .route("/v1/replies", get(replies).post(reply))
+        .route("/v1/replies/{from}", delete(remove_reply))
         // A body, not a query string: addresses stay out of proxy logs.
         .route("/v1/people", post(find))
         .route("/v1/shares/{id}/members", get(members))
@@ -48,6 +54,7 @@ struct PublicKey {
 #[derive(Serialize)]
 struct Me {
     account: String,
+    email: String,
 }
 
 async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<PublicKey>) -> Reply<Json<Me>> {
@@ -59,13 +66,60 @@ async fn publish(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<Pub
     let email = me.email.filter(|e| e.len() <= FIELD_LIMIT);
     let profile = Profile {
         public_key: body.public_key,
-        email: email.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        email: email.clone().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         name: me.name,
         email_verified: me.email_verified,
     };
     let _writing = app.writes.lock().await;
     app.store.save_profile(&me.id, &profile).map_err(internal)?;
-    Ok(Json(Me { account: me.id }))
+    Ok(Json(Me {
+        account: me.id,
+        email: profile.email,
+    }))
+}
+
+#[derive(Deserialize)]
+struct NewReply {
+    to: String,
+    reply: String,
+}
+
+/// Leaves an answer to an invite code for its maker. The devices check it; the
+/// server only carries it.
+async fn reply(State(app): State<Arc<App>>, me: SignedIn, Json(body): Json<NewReply>) -> Reply<StatusCode> {
+    if body.reply.len() > REPLY_LIMIT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let _writing = app.writes.lock().await;
+    if !is_account(&body.to) || app.store.profile(&body.to).map_err(internal)?.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let waiting = app.store.replies(&body.to).map_err(internal)?;
+    if waiting.len() >= REPLIES_PER_ACCOUNT && !waiting.iter().any(|(from, _)| *from == me.id) {
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    app.store.save_reply(&body.to, &me.id, &body.reply).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct Waiting {
+    from: String,
+    reply: String,
+}
+
+async fn replies(State(app): State<Arc<App>>, me: SignedIn) -> Reply<Json<Vec<Waiting>>> {
+    let found = app.store.replies(&me.id).map_err(internal)?;
+    Ok(Json(found.into_iter().map(|(from, reply)| Waiting { from, reply }).collect()))
+}
+
+async fn remove_reply(State(app): State<Arc<App>>, me: SignedIn, Path(from): Path<String>) -> Reply<StatusCode> {
+    if !is_account(&from) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let _writing = app.writes.lock().await;
+    app.store.delete_reply(&me.id, &from).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

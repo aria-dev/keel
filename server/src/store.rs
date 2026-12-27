@@ -193,6 +193,40 @@ impl Store {
         replace(&self.dir(account).join("profile.json"), &bytes)
     }
 
+    /// Unread answers to `account`'s invite codes, as (sender, answer).
+    /// Both names must have been checked as safe for a file name.
+    pub(crate) fn replies(&self, account: &str) -> io::Result<Vec<(String, String)>> {
+        let folder = self.dir(account).join("replies");
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let from = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(reply) = read_json(&folder.join(&from))? {
+                found.push((from, reply));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    pub(crate) fn save_reply(&self, to: &str, from: &str, reply: &str) -> io::Result<()> {
+        let folder = self.dir(to).join("replies");
+        private_dir(&folder)?;
+        let bytes = serde_json::to_vec(reply).map_err(io::Error::other)?;
+        replace(&folder.join(from), &bytes)
+    }
+
+    pub(crate) fn delete_reply(&self, account: &str, from: &str) -> io::Result<()> {
+        match fs::remove_file(self.dir(account).join("replies").join(from)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Every published profile as (account, profile).
     pub(crate) fn profiles(&self) -> io::Result<Vec<(String, Profile)>> {
         let mut found = Vec::new();
