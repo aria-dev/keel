@@ -300,7 +300,7 @@ fn answer(stream: TcpStream, state: &str) -> Option<Result<String, Error>> {
     };
     reply(
         &stream,
-        if result.is_ok() { "Signed in. You can close this tab and return to Tosh." } else { "Sign-in failed. Return to Tosh." },
+        if result.is_ok() { "Signed in. You can close this tab; Tosh is ready." } else { "Sign-in failed. Return to Tosh." },
     );
     Some(result)
 }
