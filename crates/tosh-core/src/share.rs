@@ -5,7 +5,7 @@
 //! between members; the key reaches each of them sealed to their public key,
 //! so the server can read neither.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
@@ -94,6 +94,10 @@ pub struct Link {
     /// The public key of ours last sent to this share's owner.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sent_key: String,
+    /// For our own share, the accounts we let in. A key is taken only from
+    /// these, whoever the server says is a member.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub members: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +222,7 @@ impl Link {
             trusted: BTreeMap::new(),
             version: 0,
             sent_key: String::new(),
+            members: BTreeSet::new(),
         }
     }
 
@@ -248,6 +253,7 @@ impl Link {
             trusted: BTreeMap::new(),
             version: 0,
             sent_key: String::new(),
+            members: BTreeSet::new(),
         };
         let (version, mut contents) = link.open(signer, doc)?;
         link.version = version;

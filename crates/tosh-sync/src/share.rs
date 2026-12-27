@@ -372,11 +372,10 @@ fn update(
         if let Some(signed) = identity.signed_ssh_key(&link.id, me)? {
             let key = identity.ssh_public().unwrap_or_default();
             if link.sent_key != key {
-                match client.call("PUT", &format!("{url}/ssh-key"), Some(json!({ "ssh_key": signed }))) {
-                    Ok(_) => link.sent_key = key.into(),
-                    // A server from before this.
-                    Err(Error::NotFound) => {}
-                    Err(error) => return Err(error),
+                // A failure must not hold back the owner's changes: next time.
+                let body = json!({ "ssh_key": signed });
+                if client.call("PUT", &format!("{url}/ssh-key"), Some(body)).is_ok() {
+                    link.sent_key = key.into();
                 }
             }
         }
@@ -529,6 +528,11 @@ pub fn share(
     // `editor` is for a server not yet updated, which asks for it.
     let body = json!({ "editor": false, "sealed_key": link.key_for(&contact.encryption)? });
     client.call("PUT", &format!("/v1/shares/{}/members/{}", link.id, contact.account), Some(body))?;
+    edit(slot, |d| {
+        if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
+            saved.members.insert(contact.account.clone());
+        }
+    })?;
     crate::sync(slot, path)?;
     Ok(())
 }
@@ -667,6 +671,12 @@ pub fn redeem(slot: &Slot, path: &Path, code: &str) -> Result<String, Error> {
         "proof": offer.proof(&parcel, &identity, &me.account)?,
     });
     client.call("POST", &format!("{url}/redeem"), Some(body))?;
+    // We may have been removed and added again, and the server forgot our key.
+    edit(slot, |d| {
+        if let Some(link) = d.shares.iter_mut().find(|l| l.id == held.share) {
+            link.sent_key.clear();
+        }
+    })?;
     // Entering the code was the consent, so nothing further is asked.
     if !data(slot)?.shares.iter().any(|l| l.id == held.share) {
         let listed: Vec<Summary> = parse(client.call("GET", "/v1/shares", None)?)?;
@@ -715,7 +725,12 @@ fn confirm(
             continue;
         }
         edit(slot, |d| {
-            confirmed.into_iter().for_each(|contact| d.pin(contact));
+            if let Some(contact) = confirmed {
+                if let Some(link) = d.shares.iter_mut().find(|l| l.id == code.share) {
+                    link.members.insert(contact.account.clone());
+                }
+                d.pin(contact);
+            }
             d.codes.retain(|c| c.id != code.id);
         })?;
         if expired {
@@ -738,8 +753,11 @@ pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Err
     let mut members: Vec<Member> = parse(client.call("GET", &format!("/v1/shares/{share}/members"), None)?)?;
     members.retain(|m| m.account != me);
     let vault = data(slot)?;
+    let admitted = vault.shares.iter().find(|l| l.id == share).map(|l| &l.members);
     for member in &mut members {
-        let contact = vault.contact(&member.email).filter(|c| c.account == member.account);
+        let contact = vault
+            .contact(&member.email)
+            .filter(|c| c.account == member.account && admitted.is_some_and(|a| a.contains(&c.account)));
         let key = contact.zip(member.ssh_key.as_deref()).and_then(|(c, signed)| c.ssh_key(share, signed));
         // Labelled, so the owner can tell whose it is on a server.
         member.public_key = key.zip(contact).map(|(key, c)| {
@@ -761,6 +779,11 @@ pub fn remove_member(slot: &Slot, path: &Path, share: &str, member: &str) -> Res
         })?;
     }
     client.call("DELETE", &format!("/v1/shares/{share}/members/{member}"), None)?;
+    edit(slot, |d| {
+        if let Some(link) = d.shares.iter_mut().find(|l| l.id == share) {
+            link.members.remove(member);
+        }
+    })?;
     if members(slot, path, share)?.is_empty() && !data(slot)?.codes.iter().any(|c| c.share == share) {
         leave(slot, path, share)?;
     }

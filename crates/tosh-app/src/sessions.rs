@@ -203,9 +203,10 @@ pub(crate) async fn ssh_connect(
         let settings = data.effective(host);
         let credential = match &settings.auth {
             Auth::Inherit | Auth::Auto => Credential::Auto {
-                // Our key for servers shared with us, unless their address
-                // has changed and we have not yet agreed to it.
-                own_key: (data.is_received(&host.id) && data.withheld(host).is_none())
+                // Our key for servers shared with us. Offering it gives an
+                // address nothing to reuse, so a changed one is not held back.
+                own_key: data
+                    .is_received(&host.id)
                     .then(|| data.identity.as_ref().and_then(|i| i.ssh_private()))
                     .flatten()
                     .map(|key| key.to_string().into()),

@@ -269,12 +269,6 @@ async fn authenticate(
             if handle.authenticate_none(user.clone()).await?.success() {
                 return Ok(true);
             }
-            if let Some(text) = own_key {
-                let key = decode_secret_key(&text, None).map_err(|_| Error::BadKey)?;
-                if with_key(handle, &user, key).await? {
-                    return Ok(true);
-                }
-            }
             for file in identity_files {
                 // Missing and passphrase-protected files are skipped; the agent may hold them.
                 let Ok(text) = std::fs::read_to_string(file).map(Zeroizing::new) else {
@@ -286,6 +280,13 @@ async fn authenticate(
                 if with_key(handle, &user, key).await? {
                     return Ok(true);
                 }
+            }
+            // After the files, so as not to use up a try a working one needed,
+            // and before the agent, which may hold more keys than a server allows.
+            if let Some(key) = own_key.and_then(|text| decode_secret_key(&text, None).ok())
+                && with_key(handle, &user, key).await?
+            {
+                return Ok(true);
             }
             return Ok(use_agent && with_agent(handle, &user).await?);
         }
