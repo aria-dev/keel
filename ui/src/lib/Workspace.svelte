@@ -241,7 +241,7 @@
       {#if view === 'sync'}
         <Sync fingerprint={tree.fingerprint} onchanged={reload} />
       {:else if view === 'keys'}
-        <Keys bind:this={keys} keys={tree.keys} onchanged={reload} />
+        <Keys bind:this={keys} keys={tree.keys} sharedAccess={tree.shared_access} onchanged={reload} />
       {:else if view === 'snippets'}
         <Snippets bind:this={snippets} snippets={tree.snippets} onchanged={reload} />
       {:else if view === 'hosts'}
@@ -296,6 +296,7 @@
 
 {#if editing}
   <HostForm
+    sharedAccess={tree.shared_access}
     host={editing}
     projectId={editing.project_id ?? openProject}
     folders={foldersIn(editing.project_id ?? openProject)}

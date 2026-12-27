@@ -1,9 +1,10 @@
 <script>
   import { untrack } from 'svelte';
 
-  let { kind = $bindable(), password = $bindable(), keyId = $bindable(), keys, group, keepsPassword } = $props();
+  // `toshKey` is the fingerprint of the key Tosh uses on its own for a host shared with us.
+  let { kind = $bindable(), password = $bindable(), keyId = $bindable(), keys, group, keepsPassword, toshKey } = $props();
 
-  const AUTOMATIC = 'Automatic, like ssh (Tailscale, config keys, agent)';
+  const AUTOMATIC = $derived(toshKey ? 'Your Tosh key for shared servers' : 'Automatic, like ssh (Tailscale, config keys, agent)');
 
   const groupChoice = $derived.by(() => {
     if (!group) return '';
@@ -19,12 +20,15 @@
 
 <label>Sign in with
   <select bind:value={kind}>
-    <option value="inherit">{group ? `From group ${group.from}: ${groupChoice}` : AUTOMATIC}</option>
+    <option value="inherit">{group && !(toshKey && group.kind !== 'key' && group.kind !== 'password') ? `From group ${group.from}: ${groupChoice}` : AUTOMATIC}</option>
     {#if group || kind === 'auto'}<option value="auto">{AUTOMATIC}</option>{/if}
     <option value="password">Password</option>
     <option value="key">SSH key</option>
   </select>
 </label>
+{#if toshKey && (kind === 'inherit' || kind === 'auto') && group?.kind !== 'key' && group?.kind !== 'password'}
+  <p class="muted">The owner gave this key access; it is the same for every server shared with you. <span class="mono">{toshKey}</span></p>
+{/if}
 {#if kind === 'password'}
   <label>Password <input type="password" bind:value={password} placeholder={keepsPassword ? 'unchanged' : ''} required={!keepsPassword} /></label>
 {:else if kind === 'key' && keys.length}

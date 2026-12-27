@@ -388,6 +388,13 @@ pub fn generate_key(comment: &str) -> Result<KeyPair, Error> {
     })
 }
 
+/// The fingerprint of an OpenSSH public key line, as servers report it.
+pub fn fingerprint_of(public_key: &str) -> Option<String> {
+    let body = public_key.split_whitespace().nth(1)?;
+    let key = russh::keys::parse_public_key_base64(body).ok()?;
+    Some(key.fingerprint(HashAlg::Sha256).to_string())
+}
+
 /// Checks that a pasted private key can be used and returns its public half.
 pub fn public_key_of(private_key: &str, passphrase: Option<&str>) -> Result<String, Error> {
     decode_secret_key(private_key, passphrase)
