@@ -63,6 +63,8 @@ pub(crate) async fn sync_sign_in(window: WebviewWindow, state: State<'_, AppStat
     let app_window = window.clone();
     let session = tauri::async_runtime::spawn_blocking(move || {
         let login = tosh_sync::begin_sign_in(&server)?;
+        // Held until sign-in ends: on macOS, dropping it closes the window.
+        #[cfg_attr(not(target_os = "macos"), allow(clippy::let_unit_value))]
         let _page = show(&app_window, login.url(), &cancelled)?;
         login.finish(SIGN_IN_TIMEOUT, &cancelled)
     })
