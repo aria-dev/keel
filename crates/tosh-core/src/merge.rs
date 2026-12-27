@@ -50,6 +50,10 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
             .cloned()
             .collect();
     }
+    // A key either side may have put on a server stays on record as there.
+    for grant in &mut data.grants {
+        grant.present |= ours.grants.iter().chain(&theirs.grants).any(|g| g.id == grant.id && g.present);
+    }
     keep_origins(&mut data, base, ours, theirs);
     repair(&mut data, &[ours, theirs, base]);
     Merged { data, conflicts }

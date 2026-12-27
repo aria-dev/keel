@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Auth, Data, Root};
+use crate::{Auth, Data, Root, SshKey};
 
 /// A member's key on one server: put there, or about to be.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Grant {
     /// Server, user and key: the same access through two shares is one grant.
     pub id: String,
@@ -17,9 +17,12 @@ pub struct Grant {
     pub address: String,
     pub port: u16,
     pub username: String,
-    /// The vault key we signed in with, to take it off a host since deleted.
+    /// What we signed in with to put it there, to take it off again after the
+    /// host has been deleted or changed.
+    #[serde(default)]
+    pub auth: Auth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
+    pub sign_key: Option<SshKey>,
     pub account: String,
     pub email: String,
     /// `ssh-ed25519 <base64>`.
@@ -30,7 +33,15 @@ pub struct Grant {
     /// Why the last attempt failed. Empty if it did not.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Its removal has been tried. The key is then never taken from here again,
+    /// so that a removed one does not come back.
+    #[serde(default)]
+    pub revoked: bool,
 }
+
+/// The reason recorded while a change is under way, or after it was undone by
+/// another.
+const UNCONFIRMED: &str = "not confirmed yet";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
@@ -49,11 +60,17 @@ impl Data {
     /// The hosts that sharing this gives access to.
     pub fn shared_hosts(&self, kind: Root, root: &str) -> Vec<&crate::Host> {
         match kind {
-            Root::Host => self.hosts.iter().filter(|h| h.id == root).collect(),
+            Root::Host => self
+                .hosts
+                .iter()
+                .filter(|h| h.id == root && !self.is_received(&h.id))
+                .collect(),
             Root::Folder => {
                 let inside = self.subtree(root);
                 let within = |f: &Option<String>| f.as_ref().is_some_and(|f| inside.contains(f));
-                self.hosts.iter().filter(|h| within(&h.folder_id)).collect()
+                // Not what others shared with us and we filed here.
+                let ours = |h: &&crate::Host| within(&h.folder_id) && !self.is_received(&h.id);
+                self.hosts.iter().filter(ours).collect()
             }
         }
     }
@@ -62,7 +79,7 @@ impl Data {
     /// were not told this time is the one we put there before.
     fn wanted(&self, keys: &[MemberKey]) -> BTreeMap<String, Grant> {
         let mut known: HashMap<&str, (&str, &str)> = HashMap::new();
-        for grant in &self.grants {
+        for grant in self.grants.iter().filter(|g| !g.revoked) {
             known.insert(&grant.account, (&grant.email, &grant.key));
         }
         for member in keys {
@@ -73,8 +90,8 @@ impl Data {
             for host in self.shared_hosts(link.kind, &link.root) {
                 let settings = self.effective(host);
                 let port = settings.port.unwrap_or(22);
-                let key_id = match &settings.auth {
-                    Auth::Key { key_id } => Some(key_id.clone()),
+                let sign_key = match &settings.auth {
+                    Auth::Key { key_id } => self.keys.iter().find(|k| &k.id == key_id).cloned(),
                     _ => None,
                 };
                 for account in &link.members {
@@ -89,7 +106,8 @@ impl Data {
                         address: host.address.clone(),
                         port,
                         username: settings.username.clone(),
-                        key_id: key_id.clone(),
+                        auth: settings.auth.clone(),
+                        sign_key: sign_key.clone(),
                         account: account.clone(),
                         email: email.into(),
                         key: key.into(),
@@ -125,34 +143,52 @@ impl Data {
         plan
     }
 
-    /// Records how a change went. `sent` is whether the server may have run it.
+    /// Recorded before a server is touched, so that nothing put there is ever
+    /// unaccounted for, even if we are stopped half way.
+    pub fn access_intent(&mut self, grant: &Grant, change: Change) {
+        self.put_grant(Grant {
+            present: grant.present || change == Change::Add,
+            revoked: change == Change::Remove,
+            error: UNCONFIRMED.into(),
+            ..grant.clone()
+        });
+    }
+
+    /// Records how a change went. `grant` is as planned, and `sent` is whether
+    /// the server may have run it.
     pub fn access_done(&mut self, grant: &Grant, change: Change, result: Result<(), String>, sent: bool) {
-        let before = self.grants.iter().position(|g| g.id == grant.id);
-        let was_present = before.is_some_and(|i| self.grants[i].present);
         let next = match (change, result) {
             (Change::Remove, Ok(())) => None,
             // Never got there, so there is nothing to take away.
-            (Change::Remove, Err(_)) if !was_present => None,
+            (Change::Remove, Err(_)) if !grant.present => None,
             (Change::Remove, Err(error)) => Some((true, error)),
             (Change::Add, Ok(())) => Some((true, String::new())),
-            (Change::Add, Err(error)) => Some((was_present || sent, error)),
+            (Change::Add, Err(error)) => Some((grant.present || sent, error)),
         };
-        match (before, next) {
-            (Some(i), None) => {
-                self.grants.remove(i);
-            }
-            (found, Some((present, error))) => {
-                let grant = Grant {
-                    present,
-                    error,
-                    ..grant.clone()
-                };
-                match found {
-                    Some(i) => self.grants[i] = grant,
-                    None => self.grants.push(grant),
+        match next {
+            Some((present, error)) => self.put_grant(Grant {
+                present,
+                error,
+                revoked: change == Change::Remove,
+                ..grant.clone()
+            }),
+            None => {
+                self.grants.retain(|g| g.id != grant.id);
+                if change == Change::Remove && grant.present {
+                    // The same line may have served another name of this server.
+                    let shared = |g: &&mut Grant| g.username == grant.username && g.key == grant.key && !g.revoked;
+                    for other in self.grants.iter_mut().filter(shared) {
+                        other.error = UNCONFIRMED.into();
+                    }
                 }
             }
-            (None, None) => {}
+        }
+    }
+
+    fn put_grant(&mut self, grant: Grant) {
+        match self.grants.iter_mut().find(|g| g.id == grant.id) {
+            Some(found) => *found = grant,
+            None => self.grants.push(grant),
         }
     }
 }
@@ -231,6 +267,54 @@ mod tests {
         assert_eq!(data.grants[0].error, "unreachable");
         assert_eq!(apply(&mut data, &[], Ok(())), [Change::Remove]);
         assert!(data.grants.is_empty());
+    }
+
+    #[test]
+    fn a_key_being_added_is_already_on_record() {
+        let mut data = data();
+        let (grant, change) = data.access_plan(&ben()).remove(0);
+        data.access_intent(&grant, change);
+        // Stopped here: it is added again, or removed if no longer wanted.
+        assert_eq!(data.access_plan(&[])[0].1, Change::Add);
+        data.shares.clear();
+        assert_eq!(data.access_plan(&[])[0].1, Change::Remove);
+    }
+
+    #[test]
+    fn a_removed_key_does_not_come_back() {
+        let mut data = data();
+        apply(&mut data, &ben(), Ok(()));
+        data.shares[0].members.clear();
+        apply(&mut data, &[], Err("unreachable".into()));
+        // Let in again, before their new key has arrived.
+        data.shares[0].members.insert("ben".into());
+        assert_eq!(data.access_plan(&[])[0].1, Change::Remove);
+    }
+
+    #[test]
+    fn another_name_for_the_same_server_is_put_back() {
+        let mut data = data();
+        let mut alias = data.hosts[0].clone();
+        (alias.id, alias.address) = ("alias".into(), "web.internal".into());
+        data.hosts.push(alias);
+        apply(&mut data, &ben(), Ok(()));
+        data.hosts.pop();
+        assert_eq!(apply(&mut data, &[], Ok(())), [Change::Remove]);
+        assert_eq!(apply(&mut data, &[], Ok(())), [Change::Add]);
+    }
+
+    #[test]
+    fn a_server_shared_with_us_is_not_given_to_others() {
+        let mut data = data();
+        let mut theirs = Link::new("t".into(), Root::Host, "web".into(), "mallory".into());
+        theirs.mine = false;
+        // What arrived is what marks a host as theirs.
+        theirs.base = Some(Box::new(Data {
+            hosts: data.hosts.clone(),
+            ..Default::default()
+        }));
+        data.shares.push(theirs);
+        assert!(data.access_plan(&ben()).is_empty());
     }
 
     #[test]

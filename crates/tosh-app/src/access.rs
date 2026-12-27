@@ -1,13 +1,13 @@
 //! Puts members' keys on our servers and takes them off again, signing in the
 //! way we would to open a terminal there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::State;
-use tosh_core::{Change, Data, Error, Grant, Root};
+use tosh_core::{Auth, Change, Data, Error, Grant, Root};
 use tosh_ssh::{Credential, Target, authorized_keys};
 
 use crate::{AppState, vault::with_vault};
@@ -21,13 +21,24 @@ fn text(error: impl std::fmt::Display) -> String {
 /// Long enough that a server refusing us is not hammered into banning us.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 
-/// One run at a time, and when each change last failed.
+/// One run at a time, and when signing in to each server last failed.
 pub(crate) type Failures = tokio::sync::Mutex<HashMap<String, Instant>>;
 
 #[derive(Serialize)]
 pub(crate) struct Applied {
-    grants: Vec<Grant>,
+    grants: Vec<Shown>,
     changed: bool,
+}
+
+/// A grant as the screen sees it: without what we sign in with.
+#[derive(Serialize)]
+pub(crate) struct Shown {
+    id: String,
+    label: String,
+    account: String,
+    email: String,
+    present: bool,
+    error: String,
 }
 
 #[derive(Serialize)]
@@ -64,34 +75,74 @@ pub(crate) async fn access_apply(state: State<'_, AppState>, retry: bool) -> Rep
     };
     let plan = with_vault(&state, |vault| Ok(vault.data().access_plan(&keys)))?;
     let mut changed = false;
+    // One refusal speaks for every change on that server: trying each in turn
+    // could get our address banned.
+    let mut refused: HashMap<String, String> = HashMap::new();
+    let mut waiting: HashSet<String> = HashSet::new();
     for (grant, change) in plan {
-        let attempted = format!("{change:?}|{}", grant.id);
-        if !retry && failures.get(&attempted).is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+        let server = format!("{}@{}:{}", grant.username, grant.address, grant.port);
+        if !retry && failures.get(&server).is_some_and(|at| at.elapsed() < RETRY_AFTER) && !refused.contains_key(&server) {
+            waiting.insert(server.clone());
+        }
+        if waiting.contains(&server) {
             continue;
         }
-        let (result, sent) = attempt(&state, &grant, change).await;
-        match &result {
-            Ok(()) => failures.remove(&attempted),
-            Err(_) => failures.insert(attempted, Instant::now()),
-        };
-        changed |= with_vault(&state, |vault| {
-            let mut after = vault.data().clone();
-            after.access_done(&grant, change, result, sent);
-            if after.grants == vault.data().grants {
-                return Ok(false);
+        let before = with_vault(&state, |vault| Ok(vault.data().grants.clone()))?;
+        let (result, sent) = match refused.get(&server) {
+            Some(error) => (Err(error.clone()), false),
+            None => {
+                record(&state, |data| data.access_intent(&grant, change))?;
+                let outcome = attempt(&state, &grant, change).await;
+                if outcome.refused {
+                    failures.insert(server.clone(), Instant::now());
+                    if let Err(error) = &outcome.result {
+                        refused.insert(server.clone(), error.clone());
+                    }
+                } else {
+                    failures.remove(&server);
+                }
+                (outcome.result, outcome.sent)
             }
-            vault.update(|data| {
-                data.grants = after.grants;
-                Ok(true)
-            })
-        })?;
+        };
+        record(&state, |data| data.access_done(&grant, change, result, sent))?;
+        changed |= with_vault(&state, |vault| Ok(vault.data().grants != before))?;
     }
-    let grants = with_vault(&state, |vault| Ok(vault.data().grants.clone()))?;
+    let grants = with_vault(&state, |vault| {
+        Ok(vault.data().grants.iter().map(shown).collect())
+    })?;
     Ok(Applied { grants, changed })
 }
 
-/// The outcome, and whether the server may have run the command.
-async fn attempt(state: &AppState, grant: &Grant, change: Change) -> (Result<(), String>, bool) {
+fn shown(grant: &Grant) -> Shown {
+    Shown {
+        id: grant.id.clone(),
+        label: grant.label.clone(),
+        account: grant.account.clone(),
+        email: grant.email.clone(),
+        present: grant.present,
+        error: grant.error.clone(),
+    }
+}
+
+fn record(state: &AppState, change: impl FnOnce(&mut Data)) -> Reply<()> {
+    with_vault(state, |vault| {
+        vault.update(|data| {
+            change(data);
+            Ok(())
+        })
+    })
+}
+
+struct Outcome {
+    result: Result<(), String>,
+    /// The server may have run the command.
+    sent: bool,
+    /// Signing in failed.
+    refused: bool,
+}
+
+async fn attempt(state: &AppState, grant: &Grant, change: Change) -> Outcome {
+    let mut refused = false;
     let prepared = async {
         if change == Change::Add && grant.username.is_empty() {
             return Err("set a username on this host, so that they can sign in".to_string());
@@ -105,13 +156,22 @@ async fn attempt(state: &AppState, grant: &Grant, change: Change) -> (Result<(),
         let target = crate::sessions::resolve(target, port_set).await?;
         let login = tosh_ssh::login(target).await.map_err(|error| match error {
             tosh_ssh::Error::UnknownHost { .. } => "connect to this host once yourself, to confirm its identity".into(),
-            error => text(error),
+            error => {
+                refused = true;
+                text(error)
+            }
         })?;
         Ok((login, command))
     };
     let (login, command) = match prepared.await {
         Ok(ready) => ready,
-        Err(error) => return (Err(error), false),
+        Err(error) => {
+            return Outcome {
+                result: Err(error),
+                sent: false,
+                refused,
+            };
+        }
     };
     let result = match login.run(&command).await {
         Ok(0) => Ok(()),
@@ -121,26 +181,31 @@ async fn attempt(state: &AppState, grant: &Grant, change: Change) -> (Result<(),
         Ok(_) => Err("the server could not change authorized_keys".into()),
         Err(error) => Err(text(error)),
     };
-    (result, true)
+    Outcome {
+        result,
+        sent: true,
+        refused: false,
+    }
 }
 
 /// How we reach the server a grant is on, and whether we chose its port.
 fn target(data: &Data, grant: &Grant) -> Result<(Target, bool), Error> {
-    let host = data.hosts.iter().find(|h| h.id == grant.host);
-    let settings = host.map(|h| data.effective(h));
-    let credential = match (host, &settings) {
-        (Some(host), Some(settings)) => crate::sessions::credential(data, host, &settings.auth)?,
-        // The host has since been deleted: what we signed in with last.
-        _ => match grant.key_id.as_ref().and_then(|id| data.keys.iter().find(|k| &k.id == id)) {
-            Some(key) => Credential::Key {
-                private_key: key.private_key.clone().into(),
-                passphrase: key.passphrase.clone().map(Into::into),
-            },
-            None => Credential::Auto {
-                own_key: None,
-                identity_files: Vec::new(),
-                use_agent: true,
-            },
+    // The host as it is now, if it still means the same server and user.
+    let current = data.hosts.iter().find(|h| h.id == grant.host).map(|h| (h, data.effective(h))).filter(|(h, s)| {
+        h.address == grant.address && s.username == grant.username && s.port.unwrap_or(22) == grant.port
+    });
+    let credential = match (&current, &grant.auth, &grant.sign_key) {
+        (Some((host, settings)), ..) => crate::sessions::credential(data, host, &settings.auth)?,
+        // Deleted or changed since: what we signed in with then.
+        (None, Auth::Password { password }, _) => Credential::Password(password.clone().into()),
+        (None, _, Some(key)) => Credential::Key {
+            private_key: key.private_key.clone().into(),
+            passphrase: key.passphrase.clone().map(Into::into),
+        },
+        _ => Credential::Auto {
+            own_key: None,
+            identity_files: Vec::new(),
+            use_agent: true,
         },
     };
     let target = Target {
@@ -152,5 +217,5 @@ fn target(data: &Data, grant: &Grant) -> Result<(Target, bool), Error> {
         tmux: false,
         mosh: false,
     };
-    Ok((target, settings.is_none_or(|s| s.port.is_some())))
+    Ok((target, current.is_none_or(|(_, s)| s.port.is_some())))
 }
