@@ -37,6 +37,8 @@ export const api = {
   syncStatus: () => invoke('sync_status'),
   syncConnect: (server, token, password, recordActivity) =>
     invoke('sync_connect', { server, token, password, recordActivity }),
+  accessApply: (retry) => invoke('access_apply', { retry }),
+  accessPreview: (kind, root) => invoke('access_preview', { kind, root }),
   shareInvite: (kind, root, email) => invoke('share_invite', { kind, root, email }),
   shareRedeem: (code) => invoke('share_redeem', { code }),
   shareCodes: () => invoke('share_codes'),

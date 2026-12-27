@@ -2,7 +2,7 @@
   import { api, DEFAULT_SERVER } from './api.js';
   import SignIn from './SignIn.svelte';
   import { confirm } from './dialog.svelte.js';
-  import { loadStatus, sync, syncNow } from './sync.svelte.js';
+  import { access, applyAccess, loadStatus, sync, syncNow } from './sync.svelte.js';
 
   let { fingerprint, onchanged } = $props();
 
@@ -71,6 +71,14 @@
     {#if error}<p class="error">{error}</p>{/if}
     <div class="buttons">
       <button class="primary" onclick={syncNow} disabled={sync.busy}>{sync.busy ? 'Syncing…' : 'Sync now'}</button>
+      <!-- Here too, as a share that has ended has no panel of its own. -->
+      {#each access.grants.filter((g) => g.error) as grant (grant.id)}
+        <p class="muted">{grant.email} on {grant.label}: {grant.error}</p>
+      {/each}
+      {#if access.error || access.grants.some((g) => g.error)}
+        <p class="muted">{access.error}</p>
+        <button onclick={() => applyAccess(true)} disabled={access.busy}>{access.busy ? 'Trying…' : 'Try server access again'}</button>
+      {/if}
       {#if sync.status.account}
         {#if busy}
           <button onclick={api.syncSignInCancel}>Cancel sign-in</button>

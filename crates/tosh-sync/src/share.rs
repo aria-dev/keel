@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tosh_core::{Code, Contact, Data, Identity, Link, Offer, Project, Root, fingerprint, new_id};
+use tosh_core::{MemberKey, Code, Contact, Data, Identity, Link, Offer, Project, Root, fingerprint, new_id};
 
 use crate::client::Client;
 use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
@@ -758,14 +758,40 @@ pub fn members(slot: &Slot, path: &Path, share: &str) -> Result<Vec<Member>, Err
         let contact = vault
             .contact(&member.email)
             .filter(|c| c.account == member.account && admitted.is_some_and(|a| a.contains(&c.account)));
-        let key = contact.zip(member.ssh_key.as_deref()).and_then(|(c, signed)| c.ssh_key(share, signed));
-        // Labelled, so the owner can tell whose it is on a server.
-        member.public_key = key.zip(contact).map(|(key, c)| {
-            let email: String = c.email.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
-            format!("{key} tosh:{email}")
-        });
+        member.public_key = contact.zip(member.ssh_key.as_deref()).and_then(|(c, signed)| c.ssh_key(share, signed));
     }
     Ok(members)
+}
+
+/// The checked keys of everyone in our shares. Those who have since left are no
+/// longer let in. A share the server would not list is left as it was.
+pub fn member_keys(slot: &Slot, path: &Path) -> Result<Vec<MemberKey>, Error> {
+    let shares: Vec<String> = data(slot)?.shares.iter().filter(|l| l.mine).map(|l| l.id.clone()).collect();
+    let mut keys = Vec::new();
+    for share in shares {
+        // Read first: someone let in while we ask must not count as gone.
+        let admitted = match data(slot)?.shares.iter().find(|l| l.id == share) {
+            Some(link) => link.members.clone(),
+            None => continue,
+        };
+        let Ok(listed) = members(slot, path, &share) else {
+            continue;
+        };
+        edit(slot, |d| {
+            if let Some(link) = d.shares.iter_mut().find(|l| l.id == share) {
+                link.members
+                    .retain(|m| !admitted.contains(m) || listed.iter().any(|l| &l.account == m));
+            }
+        })?;
+        keys.extend(listed.into_iter().filter_map(|m| {
+            Some(MemberKey {
+                account: m.account,
+                key: m.public_key?,
+                email: m.email,
+            })
+        }));
+    }
+    Ok(keys)
 }
 
 /// Removes someone. With no one left, the item stops being shared.

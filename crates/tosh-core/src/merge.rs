@@ -35,6 +35,7 @@ pub fn merge(base: &Data, ours: &Data, theirs: &Data) -> Merged {
         shares: list(&base.shares, &ours.shares, &theirs.shares, |l| l.id.clone(), n),
         contacts: list(&base.contacts, &ours.contacts, &theirs.contacts, |c| c.email.clone(), n),
         codes: list(&base.codes, &ours.codes, &theirs.codes, |c| c.id.clone(), n),
+        grants: list(&base.grants, &ours.grants, &theirs.grants, |g| g.id.clone(), n),
     };
     // Whichever device saw the newer version, an older one is refused from now.
     for link in &mut data.shares {

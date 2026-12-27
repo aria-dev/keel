@@ -5,7 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{Code, Contact, Error, Identity, Link, Result, crypto};
 
 /// Version of the vault contents written by this build.
-pub const SCHEMA: u32 = 5;
+pub const SCHEMA: u32 = 6;
 /// What a share's contents are written as. Unchanged since 4, so that members
 /// need not update when only the owner's vault has.
 pub(crate) const SHARED_SCHEMA: u32 = 4;
@@ -35,6 +35,9 @@ pub struct Data {
     /// Codes we made which are still unanswered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub codes: Vec<Code>,
+    /// Members' keys we have put on servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::Grant>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

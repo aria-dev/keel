@@ -1,5 +1,6 @@
 //! Data model and encrypted storage. No networking, no UI.
 
+mod access;
 mod crypto;
 mod merge;
 mod model;
@@ -7,6 +8,7 @@ mod share;
 mod trust;
 mod vault;
 
+pub use access::{Change, Grant, MemberKey};
 pub use merge::{Merged, align_projects, merge};
 pub use model::{Auth, Data, Effective, Folder, Host, KnownHost, Project, SCHEMA, Snippet, SshKey, new_id};
 pub use share::{Endpoint, Identity, Link, Root, fingerprint};
