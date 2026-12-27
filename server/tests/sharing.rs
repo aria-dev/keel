@@ -535,3 +535,97 @@ fn a_code_used_by_many_requests_at_once_works_once() {
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }
+
+#[test]
+fn a_reset_empties_one_account_and_leaves_the_others_alone() {
+    let f = Fixture::new();
+    let asha = f.token("asha", Some("asha@example.com"));
+    let ravi = f.token("ravi", Some("ravi@example.com"));
+    let asha_id = f.publish(&asha, "asha@example.com");
+    let ravi_id = f.publish(&ravi, "ravi@example.com");
+    let mine = "11111111111111111111111111111111";
+    let theirs = "22222222222222222222222222222222";
+    let other = "33333333333333333333333333333333";
+    new_share(&f, &asha, mine);
+    new_share(&f, &ravi, theirs);
+    new_share(&f, &ravi, other);
+    let seat = |share: &str, account: &str| format!("/v1/shares/{share}/members/{account}");
+    let key = || Some(json!({ "sealed_key": "k" }));
+    assert_eq!(f.call(&asha, "PUT", &seat(mine, &ravi_id), key()).0, 204);
+    assert_eq!(f.call(&ravi, "PUT", &seat(theirs, &asha_id), key()).0, 204);
+    let invite_of = |n: usize| f.dir.join("invites").join(format!("{}.json", invite_id(n)));
+    let to = "Asha@example.com";
+    assert_eq!(invite(&f, &asha, &invite_id(1), mine, "ravi@example.com", "p"), 204);
+    assert_eq!(invite(&f, &ravi, &invite_id(2), theirs, to, "p"), 204);
+    assert_eq!(invite(&f, &ravi, &invite_id(3), other, to, "p"), 204);
+    assert_eq!(invite(&f, &ravi, &invite_id(4), theirs, "someone@example.com", "p"), 204);
+
+    let vault = |token: &str| f.call(token, "GET", "/v1/vault", None).1;
+    let put = |token: &str, base: u64, text: &str| {
+        let body = json!({ "base": base, "vault": text });
+        f.call(token, "PUT", "/v1/vault", Some(body)).0
+    };
+    let reset = |token: &str, body: Value| f.call(token, "DELETE", "/v1/vault", Some(body)).0;
+    let erase = || json!({ "confirm": "erase" });
+    assert_eq!(put(&asha, 0, "asha-1"), 200);
+    assert_eq!(put(&asha, 1, "asha-2"), 200);
+    assert_eq!(put(&ravi, 0, "ravi-1"), 200);
+
+    // Nothing happens without the right token and the right words.
+    assert_eq!(reset("nobody", erase()), 401);
+    assert_eq!(reset("not.a.token", erase()), 401);
+    for body in [
+        json!({}),
+        json!({ "confirm": "yes" }),
+        json!({ "confirm": "erase", "x": 1 }),
+    ] {
+        assert!([400, 422].contains(&reset(&asha, body)));
+    }
+    assert!([400, 415].contains(&f.call(&asha, "DELETE", "/v1/vault", None).0));
+    assert_eq!(vault(&asha), json!({ "revision": 2, "vault": "asha-2" }));
+    assert!(invite_of(1).exists());
+
+    assert_eq!(reset(&asha, erase()), 204);
+    let empty = json!({ "revision": 3, "vault": null });
+    assert_eq!(vault(&asha), empty);
+    // Again changes nothing.
+    assert_eq!(reset(&asha, erase()), 204);
+    assert_eq!(vault(&asha), empty);
+
+    assert_eq!(f.call(&asha, "GET", "/v1/shares", None), (200, json!([])));
+    assert_eq!(f.call(&ravi, "GET", &format!("/v1/shares/{mine}"), None).0, 404);
+    assert!(f.dir.join("deleted-shares").join(mine).join("doc.json").exists());
+    assert!(!invite_of(1).exists() && !invite_of(2).exists());
+    // Others' invites to other shares, and to other people, stay.
+    assert!(invite_of(3).exists() && invite_of(4).exists());
+    let members = f.call(&ravi, "GET", &format!("/v1/shares/{theirs}/members"), None).1;
+    assert_eq!(members.as_array().unwrap().len(), 1);
+    let wanted = json!({ "email": "asha@example.com" });
+    assert_eq!(f.call(&ravi, "POST", "/v1/people", Some(wanted)).0, 404);
+    let wanted = json!({ "email": "ravi@example.com" });
+    assert_eq!(f.call(&asha, "POST", "/v1/people", Some(wanted)).0, 200);
+    assert_eq!(vault(&ravi), json!({ "revision": 1, "vault": "ravi-1" }));
+
+    // Old devices are refused; a fresh start is accepted. The old vault stays
+    // however many uploads follow.
+    assert_eq!(put(&asha, 2, "stale"), 409);
+    for base in 3..30 {
+        assert_eq!(put(&asha, base, "new"), 200);
+    }
+    let kept = f.dir.join("users").join(&asha_id).join("reset-vaults/2.json");
+    let kept: Value = serde_json::from_slice(&std::fs::read(kept).unwrap()).unwrap();
+    assert_eq!(kept, json!({ "revision": 2, "vault": "asha-2" }));
+
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}
+
+#[test]
+fn a_reset_of_an_account_with_no_vault_changes_no_revision() {
+    let f = Fixture::new();
+    let new = f.token("new", None);
+    let erase = Some(json!({ "confirm": "erase" }));
+    assert_eq!(f.call(&new, "DELETE", "/v1/vault", erase).0, 204);
+    let vault = f.call(&new, "GET", "/v1/vault", None).1;
+    assert_eq!(vault, json!({ "revision": 0, "vault": null }));
+    std::fs::remove_dir_all(&f.dir).unwrap();
+}

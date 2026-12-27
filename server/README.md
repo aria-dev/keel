@@ -90,6 +90,29 @@ and a large answer another 60 seconds to be received before the connection is dr
 connection which takes 100 seconds to send headers, or is idle that long, is closed. The number
 of connections is not limited.
 
+## Resetting an account
+
+For someone who has lost both their master password and recovery key. `DELETE /v1/vault` with
+`{"confirm":"erase"}` and their bearer token answers 204. For that account only:
+
+- The vault is emptied, one revision on. Shares it owns are deleted, it leaves shares owned by
+  others, and its published profile is removed.
+- The old vault is moved to `users/<account>/reset-vaults/<revision>.json` (the newest 5 are kept).
+  Deleted shares are in `deleted-shares/`.
+
+Anyone holding the account's token can do this. To put the vault back, which only helps if the old
+master password or recovery key turns up, stop the server and run as its user, with `N` the file
+to restore. The revision must end up higher than the current one:
+
+```sh
+cd /var/lib/tosh-server/users/<account>
+jq -c --argjson now "$(jq .revision vault.json)" '.revision = $now + 1' reset-vaults/N.json > restore.tmp
+mv restore.tmp vault.json
+```
+
+A deleted share goes back with `mv deleted-shares/<id> shares/<id>`. Memberships in other people's
+shares and pending invites are not restored; the owners have to add the account again.
+
 ## What is stored
 
 In `/var/lib/tosh-server`: hashes of the tokens and, per account, the encrypted vault,

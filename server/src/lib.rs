@@ -108,6 +108,14 @@ struct SignedIn {
     email_verified: bool,
 }
 
+impl FromRequestParts<Arc<App>> for Caller {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, StatusCode> {
+        caller(parts, app).await
+    }
+}
+
 impl App {
     fn requires_verified_email(&self) -> bool {
         self.oidc.as_ref().is_some_and(Oidc::requires_verified_email)
@@ -189,6 +197,33 @@ async fn upload(
         .ok_or(StatusCode::CONFLICT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reset {
+    confirm: String,
+}
+
+/// Starts the account again, for someone who can no longer open their vault.
+async fn reset(State(app): State<Arc<App>>, who: Caller, Json(body): Json<Reset>) -> Result<StatusCode, StatusCode> {
+    if body.confirm != "erase" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (user, email) = match who {
+        Caller::Token(id) => (id, None),
+        Caller::SignedIn(account) => {
+            // An address that could not redeem an invite takes none with it.
+            let usable = account.email_verified || !app.requires_verified_email();
+            (account.id, account.email.filter(|_| usable))
+        }
+    };
+    let _writing = app.writes.lock().await;
+    sharing::leave_all(&app, &user, email.as_deref())?;
+    app.store.delete_profile(&user).map_err(internal)?;
+    // Last: an account without a vault has been reset in full.
+    app.store.reset_vault(&user).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn record(
     State(app): State<Arc<App>>,
     User(user): User,
@@ -231,7 +266,7 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         writes: Mutex::new(()),
     });
     let large = Router::new()
-        .route("/v1/vault", get(download).put(upload))
+        .route("/v1/vault", get(download).put(upload).delete(reset))
         .merge(sharing::document_routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .route_layer(from_fn_with_state(
