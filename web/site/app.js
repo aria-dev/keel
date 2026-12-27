@@ -11,14 +11,8 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /* Download ------------------------------------------------------------- */
 
-const mac = $('#mac');
 const note = $('#note');
 const fail = $('#fail');
-
-function unavailable() {
-  mac.textContent = 'macOS build coming soon';
-  mac.disabled = true;
-}
 
 async function json(path, options) {
   const response = await fetch(path, { ...options, signal: AbortSignal.timeout(10000) });
@@ -26,27 +20,12 @@ async function json(path, options) {
   return response.json();
 }
 
-async function loadRelease() {
-  try {
-    const release = await json('/api/release', { cache: 'no-store' });
-    if (release.available !== true) return unavailable();
-    $('#version').textContent = release.version;
-    $('#size').textContent = `${(release.size / 1e6).toFixed(1)} MB`;
-    $('#sha').textContent = release.sha256;
-    $('#release').hidden = false;
-    mac.textContent = 'Download for macOS';
-    mac.disabled = false;
-  } catch {
-    unavailable();
-  }
-}
-
-mac.addEventListener('click', async () => {
-  mac.disabled = true;
+async function createLink(platform, button) {
+  button.disabled = true;
   note.textContent = 'Preparing your link…';
   fail.textContent = '';
   try {
-    const link = await json('/api/download-link', { method: 'POST' });
+    const link = await json(`/api/download-link?platform=${platform}`, { method: 'POST' });
     const url = new URL(link.url, location.href);
     if (typeof link.url !== 'string' || !link.url || !['https:', 'http:'].includes(url.protocol)) {
       throw new Error('bad link');
@@ -58,11 +37,34 @@ mac.addEventListener('click', async () => {
     note.textContent = '';
     fail.textContent = 'Could not create a download link. Please try again in a minute.';
   } finally {
-    mac.disabled = false;
+    button.disabled = false;
   }
-});
+}
 
-loadRelease();
+// `prefix` names the elements showing this build's details.
+async function offer(platform, name, prefix) {
+  const button = $(`#${platform}`);
+  const unavailable = () => {
+    button.textContent = `${name} build coming soon`;
+    button.disabled = true;
+  };
+  button.addEventListener('click', () => createLink(platform, button));
+  try {
+    const release = await json(`/api/release?platform=${platform}`, { cache: 'no-store' });
+    if (release.available !== true) return unavailable();
+    $(`#${prefix}version`).textContent = release.version;
+    $(`#${prefix}size`).textContent = `${(release.size / 1e6).toFixed(1)} MB`;
+    $(`#${prefix}sha`).textContent = release.sha256;
+    $(`#${prefix}release`).hidden = false;
+    button.textContent = `Download for ${name}`;
+    button.disabled = false;
+  } catch {
+    unavailable();
+  }
+}
+
+offer('mac', 'macOS', '');
+offer('windows', 'Windows', 'windows-');
 
 /* Scroll reveals -------------------------------------------------------- */
 

@@ -180,22 +180,29 @@
       <div class="panel reveal">
         <img class="bob" src="img/icon.svg" alt="" width="96" height="96">
         <h2>Download Tosh</h2>
-        <p>For Macs with Apple Silicon today. Windows is on its way.</p>
+        <p>For Macs with Apple Silicon, and for Windows.</p>
         <div class="stores">
           <button class="btn primary big" id="mac" type="button" disabled>Checking for the macOS build…</button>
+          <button class="btn primary big" id="windows" type="button" disabled>Checking for the Windows build…</button>
           <button class="btn big" type="button" disabled>Get it on Microsoft Store <span class="soon">coming soon</span></button>
         </div>
         <p class="status" id="note" role="status"></p>
         <p class="status error" id="fail" role="alert"></p>
-        <noscript><p class="status">Turn on JavaScript to download the macOS build.</p></noscript>
+        <noscript><p class="status">Turn on JavaScript to download Tosh.</p></noscript>
         <dl id="release" hidden>
-          <div><dt>Version</dt><dd id="version"></dd></div>
+          <div><dt>Mac version</dt><dd id="version"></dd></div>
           <div><dt>Size</dt><dd id="size"></dd></div>
           <div class="wide"><dt>SHA-256</dt><dd><code id="sha"></code></dd></div>
+        </dl>
+        <dl id="windows-release" hidden>
+          <div><dt>Windows version</dt><dd id="windows-version"></dd></div>
+          <div><dt>Size</dt><dd id="windows-size"></dd></div>
+          <div class="wide"><dt>SHA-256</dt><dd><code id="windows-sha"></code></dd></div>
         </dl>
         <div class="notice">
           <strong>Before you open it</strong>
           <p>The Mac build is not yet notarised by Apple, so macOS will block it the first time. Try to open Tosh once, then go to <b>System Settings &gt; Privacy &amp; Security</b> and choose <b>Open Anyway</b>. Compare the checksum first: <code>shasum -a 256 &lt;file&gt;</code></p>
+          <p>The Windows installer is not yet signed, so SmartScreen will warn that the publisher is unknown. Compare the checksum first, in PowerShell: <code>Get-FileHash Tosh-installer.exe</code>. If it matches, choose <b>More info</b>, then <b>Run anyway</b>.</p>
         </div>
       </div>
     </section>

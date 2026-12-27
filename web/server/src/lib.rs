@@ -1,9 +1,10 @@
-//! The download website: static pages, plus the macOS build behind links that
-//! expire.
+//! The download website: static pages, plus the macOS and Windows builds behind
+//! links that expire.
 //!
 //! Anyone who can open the page can ask for a link, so expiry stops a copied
 //! link from working for ever; it does not limit who can download.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,18 +27,41 @@ const LINK_SECONDS: u64 = 10 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct App {
-    /// Holds `release.json` and the file it names.
+    /// Holds each platform's manifest and the file it names.
     releases: PathBuf,
     key: hmac::Key,
     /// Hashing a large file on every page view would be wasteful.
-    checksum: Mutex<Option<Checksum>>,
+    checksums: Mutex<HashMap<String, Checksum>>,
 }
 
 struct Checksum {
-    file: String,
     modified: SystemTime,
     size: u64,
     sha256: String,
+}
+
+/// Which build is asked for. macOS if not said.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Platform {
+    #[default]
+    Mac,
+    Windows,
+}
+
+impl Platform {
+    fn manifest(self) -> &'static str {
+        match self {
+            Self::Mac => "release.json",
+            Self::Windows => "release-windows.json",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Wanted {
+    #[serde(default)]
+    platform: Platform,
 }
 
 #[derive(Deserialize)]
@@ -81,36 +105,35 @@ fn plain(name: &str) -> bool {
 }
 
 /// The published build, or `None` if there is none.
-fn release(app: &App) -> Option<Release> {
-    let manifest = std::fs::read(app.releases.join("release.json")).ok()?;
+fn release(app: &App, platform: Platform) -> Option<Release> {
+    let name = platform.manifest();
+    let manifest = std::fs::read(app.releases.join(name)).ok()?;
     let manifest: Manifest = serde_json::from_slice(&manifest)
-        .map_err(|e| eprintln!("release.json is not valid: {e}"))
+        .map_err(|e| eprintln!("{name} is not valid: {e}"))
         .ok()?;
     if !plain(&manifest.file) {
-        eprintln!("release.json: \"file\" must be a plain file name");
+        eprintln!("{name}: \"file\" must be a plain file name");
         return None;
     }
     let path = app.releases.join(&manifest.file);
     let found = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
     let (size, modified) = (found.len(), found.modified().ok()?);
 
-    let mut cache = app.checksum.lock().unwrap_or_else(|p| p.into_inner());
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|c| c.file == manifest.file && c.modified == modified && c.size == size);
-    if !fresh {
-        *cache = Some(Checksum {
-            file: manifest.file.clone(),
-            modified,
-            size,
-            sha256: sha256(&path)?,
-        });
-    }
+    let mut cache = app.checksums.lock().unwrap_or_else(|p| p.into_inner());
+    let sha256 = match cache.get(&manifest.file) {
+        Some(c) if c.modified == modified && c.size == size => c.sha256.clone(),
+        _ => {
+            let sha256 = sha256(&path)?;
+            let checksum = Checksum { modified, size, sha256: sha256.clone() };
+            cache.insert(manifest.file.clone(), checksum);
+            sha256
+        }
+    };
     Some(Release {
         version: manifest.version,
         file: manifest.file,
         size,
-        sha256: cache.as_ref()?.sha256.clone(),
+        sha256,
     })
 }
 
@@ -135,13 +158,13 @@ fn message(file: &str, expires: u64) -> Vec<u8> {
     format!("{file}\n{expires}").into_bytes()
 }
 
-async fn current(app: &Arc<App>) -> Option<Release> {
+async fn current(app: &Arc<App>, platform: Platform) -> Option<Release> {
     let app = Arc::clone(app);
-    tokio::task::spawn_blocking(move || release(&app)).await.ok().flatten()
+    tokio::task::spawn_blocking(move || release(&app, platform)).await.ok().flatten()
 }
 
-async fn info(State(app): State<Arc<App>>) -> Json<Info> {
-    Json(match current(&app).await {
+async fn info(State(app): State<Arc<App>>, Query(wanted): Query<Wanted>) -> Json<Info> {
+    Json(match current(&app, wanted.platform).await {
         Some(r) => Info {
             available: true,
             version: r.version,
@@ -157,8 +180,8 @@ async fn info(State(app): State<Arc<App>>) -> Json<Info> {
     })
 }
 
-async fn link(State(app): State<Arc<App>>) -> Result<Json<Link>, StatusCode> {
-    let release = current(&app).await.ok_or(StatusCode::NOT_FOUND)?;
+async fn link(State(app): State<Arc<App>>, Query(wanted): Query<Wanted>) -> Result<Json<Link>, StatusCode> {
+    let release = current(&app, wanted.platform).await.ok_or(StatusCode::NOT_FOUND)?;
     let expires = now() + LINK_SECONDS;
     let tag = hmac::sign(&app.key, &message(&release.file, expires));
     Ok(Json(Link {
@@ -208,7 +231,7 @@ pub fn router(site: &Path, releases: &Path) -> Router {
     let app = Arc::new(App {
         releases: releases.into(),
         key,
-        checksum: Mutex::default(),
+        checksums: Mutex::default(),
     });
     let fixed = |name: &'static str, value: &'static str| {
         SetResponseHeaderLayer::if_not_present(HeaderName::from_static(name), HeaderValue::from_static(value))
