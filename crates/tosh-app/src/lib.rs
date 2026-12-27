@@ -97,6 +97,8 @@ pub fn run(context: tauri::Context) {
             sync::share_accept,
             sync::share_decline,
             sync::share_leave,
+            vault::share_reset,
+            vault::share_allow,
         ])
         .run(context)
         .expect("failed to start Tosh");

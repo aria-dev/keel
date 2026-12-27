@@ -5,7 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{Error, Identity, Link, Result, crypto};
 
 /// Version of the vault contents written by this build.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 pub fn new_id() -> String {
     HEXLOWER.encode(&crypto::random::<16>())
@@ -238,10 +238,20 @@ impl Data {
         }
     }
 
+    /// What to connect with. A password or key not yet allowed at a shared
+    /// host's address is left out.
+    pub fn effective(&self, host: &Host) -> Effective {
+        let mut effective = self.inherited(host);
+        if self.withheld(host).is_some() {
+            effective.auth = Auth::Auto;
+        }
+        effective
+    }
+
     /// The host's own values win, then its group's, then each parent group's.
     /// Sign-in details do not cross into something shared with us: its owner
     /// chose the address, so our groups' credentials must not be sent to it.
-    pub fn effective(&self, host: &Host) -> Effective {
+    pub(crate) fn inherited(&self, host: &Host) -> Effective {
         let mut username = host.username.clone();
         let mut port = host.port;
         let mut auth = host.auth.clone();

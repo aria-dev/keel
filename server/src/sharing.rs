@@ -169,7 +169,7 @@ async fn list(State(app): State<Arc<App>>, me: SignedIn) -> Reply<Json<Vec<Summa
                 .map(|o| o.email.clone())
                 .unwrap_or_default(),
             mine: share.owner == me.id,
-            editor: mine.editor,
+            editor: share.owner == me.id,
             sealed_key: mine.sealed_key.clone(),
             revision,
             id,
@@ -198,7 +198,8 @@ async fn upload(
 ) -> Reply<Json<Saved>> {
     let _writing = app.writes.lock().await;
     let share = member_of(&app, &id, &me)?;
-    if !share.members[&me.id].editor {
+    // Members read; only the owner writes, whatever an old client asks.
+    if share.owner != me.id {
         return Err(StatusCode::FORBIDDEN);
     }
     let current = app
@@ -237,18 +238,18 @@ struct Listed {
 
 async fn members(State(app): State<Arc<App>>, me: SignedIn, Path(id): Path<String>) -> Reply<Json<Vec<Listed>>> {
     let share = owned_by(&app, &id, &me)?;
+    let owner = share.owner;
     let listed = share.members.into_iter().map(|(account, m)| Listed {
+        editor: account == owner,
         account,
         name: m.name,
         email: m.email,
-        editor: m.editor,
     });
     Ok(Json(listed.collect()))
 }
 
 #[derive(Deserialize)]
 struct Access {
-    editor: bool,
     sealed_key: String,
 }
 
@@ -280,7 +281,7 @@ async fn set_member(
     let member = Member {
         name: profile.name,
         email: profile.email,
-        editor: body.editor,
+        editor: false,
         sealed_key: body.sealed_key,
     };
     share.members.insert(account, member);

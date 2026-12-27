@@ -10,6 +10,7 @@
   import Import from '@lucide/svelte/icons/import';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import Search from '@lucide/svelte/icons/search';
   import Server from '@lucide/svelte/icons/server';
   import SquareTerminal from '@lucide/svelte/icons/square-terminal';
@@ -75,17 +76,30 @@
       if (share) return share;
     }
   }
-  const locked = (id, folder) => shareOf(id, folder)?.editor === false;
-  const viewOnly = $derived(locked(folderId, folderId));
-
   // Without an account there is no one to share with.
   const canShare = $derived(!!sync.status?.account);
 
   function shareLabel(id) {
     const share = tree.shares.find((s) => s.root === id);
-    if (!share) return '';
-    return share.mine ? 'Shared' : `From ${share.owner}${share.editor ? '' : ' · view only'}`;
+    if (share) return share.mine ? 'Shared' : `From ${share.owner}`;
+    return changedIn(id) ? 'Changed by you' : '';
   }
+
+  // The received share in which we have changed this item, if any.
+  const changedIn = (id) => tree.shares.find((s) => s.changed.includes(id));
+
+  async function resetItem(id, name) {
+    const detail = 'Your changes to it, including any password or key you set, are replaced by what the owner sent.';
+    if (!(await confirm(`Reset "${name}" to shared?`, detail, 'Reset'))) return;
+    try {
+      await api.shareReset(changedIn(id).id, id);
+      await onchanged();
+    } catch (e) {
+      say(String(e));
+    }
+  }
+
+  const resetEntry = (id, name) => changedIn(id) && { label: 'Reset to shared', icon: RotateCcw, run: () => resetItem(id, name) };
 
   const count = (id) => tree.hosts.filter((h) => h.folder_id === id).length;
 
@@ -183,37 +197,37 @@
   };
 
   const hostItems = (host) => {
-    const fixed = locked(host.id, host.folder_id);
     return [
       { label: 'Connect', icon: SquareTerminal, run: () => onopen(host) },
-      !fixed && { label: 'Edit', icon: Pencil, run: () => onedit(host) },
-      !fixed && host.auth_kind !== 'password' && { label: 'Duplicate', icon: CopyPlus, run: () => duplicate(host) },
+      { label: 'Edit', icon: Pencil, run: () => onedit(host) },
+      host.auth_kind !== 'password' && { label: 'Duplicate', icon: CopyPlus, run: () => duplicate(host) },
+      resetEntry(host.id, host.label),
       shareItem('host', host, host.label),
       SEPARATOR,
       { label: 'Copy address', icon: Copy, run: () => copyText(host.address, 'the address') },
       { label: 'Copy ssh command', icon: Terminal, run: () => copyText(sshCommand(host), 'the ssh command') },
       SEPARATOR,
       { label: 'Forget host key', icon: FingerprintPattern, run: () => forgetKey(host) },
-      !fixed && { label: 'Delete', icon: Trash, danger: true, run: () => removeHost(host) },
+      { label: 'Delete', icon: Trash, danger: true, run: () => removeHost(host) },
     ];
   };
 
   const groupItems = (group) => {
-    const fixed = locked(group.id, group.parent_id);
     return [
       { label: 'Open', icon: FolderOpen, run: () => (folderId = group.id) },
-      !fixed && { label: 'New host here', icon: Plus, run: () => onedit({ folder_id: group.id }) },
-      !fixed && { label: 'New subgroup', icon: FolderPlus, run: () => newGroup(group.id) },
-      !fixed && { label: 'Group settings', icon: Pencil, run: () => oneditgroup(group) },
+      { label: 'New host here', icon: Plus, run: () => onedit({ folder_id: group.id }) },
+      { label: 'New subgroup', icon: FolderPlus, run: () => newGroup(group.id) },
+      { label: 'Group settings', icon: Pencil, run: () => oneditgroup(group) },
+      resetEntry(group.id, group.name),
       shareItem('folder', group, group.name),
-      !fixed && SEPARATOR,
-      !fixed && { label: 'Delete', icon: Trash, danger: true, run: () => removeGroup(group) },
+      SEPARATOR,
+      { label: 'Delete', icon: Trash, danger: true, run: () => removeGroup(group) },
     ];
   };
 
   const viewItems = () => [
-    { label: 'New host', icon: Plus, disabled: !projectId || viewOnly, run: () => onedit({ folder_id: folderId }) },
-    { label: 'New group', icon: FolderPlus, disabled: !projectId || viewOnly, run: () => newGroup() },
+    { label: 'New host', icon: Plus, disabled: !projectId, run: () => onedit({ folder_id: folderId }) },
+    { label: 'New group', icon: FolderPlus, disabled: !projectId, run: () => newGroup() },
     { label: 'Import SSH config', icon: Import, disabled: !projectId, run: importConfig },
   ];
 
@@ -334,8 +348,8 @@
       <input type="search" placeholder="Search hosts, then press Enter to connect" bind:value={search} spellcheck="false" />
     </form>
     <div class="toolbar">
-      <button class="primary" disabled={!projectId || viewOnly} onclick={() => onedit({ folder_id: folderId })}><Plus size={15} />New host</button>
-      <button disabled={!projectId || viewOnly} onclick={() => newGroup()}><FolderPlus size={15} />New group</button>
+      <button class="primary" disabled={!projectId} onclick={() => onedit({ folder_id: folderId })}><Plus size={15} />New host</button>
+      <button disabled={!projectId} onclick={() => newGroup()}><FolderPlus size={15} />New group</button>
       <button disabled={!projectId} onclick={importConfig}><Import size={15} />Import SSH config</button>
     </div>
   </div>
@@ -372,7 +386,7 @@
             ondrop={(e) => drop(e, 'group', group.id)}
             {@attach contextMenu(() => groupItems(group))}
           >
-            {#if !viewOnly}{@render handle('group', group.id, group.name)}{/if}
+            {@render handle('group', group.id, group.name)}
             <button class="main" onclick={() => (folderId = group.id)}>
               <span class="badge" style:background={colour(group.id)}><Folder size={20} /></span>
               <span class="text"><strong>{group.name}</strong><span class="muted">{count(group.id)} {count(group.id) === 1 ? 'host' : 'hosts'}{shareLabel(group.id) && ` · ${shareLabel(group.id)}`}</span></span>
@@ -380,10 +394,8 @@
             {#if tree.shares.some((s) => s.root === group.id) || (canShare && !shareOf(group.id, group.parent_id))}
               <button class="ghost" title="Sharing" onclick={() => onshare({ kind: 'folder', id: group.id, name: group.name })}><Users size={15} /></button>
             {/if}
-            {#if !locked(group.id, group.parent_id)}
-              <button class="ghost" title="Group settings" onclick={() => oneditgroup(group)}><Pencil size={15} /></button>
-              <button class="ghost" title="Delete group" onclick={() => removeGroup(group)}><Trash size={15} /></button>
-            {/if}
+            <button class="ghost" title="Group settings" onclick={() => oneditgroup(group)}><Pencil size={15} /></button>
+            <button class="ghost" title="Delete group" onclick={() => removeGroup(group)}><Trash size={15} /></button>
           </article>
         {/each}
       </div>
@@ -400,7 +412,7 @@
             ondrop={(e) => drop(e, 'host', host.id)}
             {@attach contextMenu(() => hostItems(host))}
           >
-            {#if !term && !viewOnly}{@render handle('host', host.id, host.label)}{/if}
+            {#if !term}{@render handle('host', host.id, host.label)}{/if}
             <button class="main" onclick={() => onopen(host)}>
               <span class="badge" style:background={colour(host.id)}><Server size={20} /></span>
               <span class="text"><strong>{host.label}</strong><span class="muted">{target(host)}{shareLabel(host.id) && ` · ${shareLabel(host.id)}`}</span></span>
@@ -408,10 +420,8 @@
             {#if tree.shares.some((s) => s.root === host.id) || (canShare && !shareOf(host.id, host.folder_id))}
               <button class="ghost" title="Sharing" onclick={() => onshare({ kind: 'host', id: host.id, name: host.label })}><Users size={15} /></button>
             {/if}
-            {#if !locked(host.id, host.folder_id)}
-              <button class="ghost" title="Edit host" onclick={() => onedit(host)}><Pencil size={15} /></button>
-              <button class="ghost" title="Delete host" onclick={() => removeHost(host)}><Trash size={15} /></button>
-            {/if}
+            <button class="ghost" title="Edit host" onclick={() => onedit(host)}><Pencil size={15} /></button>
+            <button class="ghost" title="Delete host" onclick={() => removeHost(host)}><Trash size={15} /></button>
           </article>
         {/each}
       </div>

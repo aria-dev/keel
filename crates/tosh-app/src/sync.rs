@@ -223,10 +223,9 @@ pub(crate) async fn share_add(
     kind: Root,
     root: String,
     person: Person,
-    editor: bool,
 ) -> Reply<()> {
     let (vault, path) = (Arc::clone(&state.vault), state.sync_path.clone());
-    exclusive(&state, move || tosh_sync::share(&vault, &path, kind, &root, &person, editor))
+    exclusive(&state, move || tosh_sync::share(&vault, &path, kind, &root, &person))
         .await?
         .map_err(text)
 }

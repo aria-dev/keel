@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tosh_core::{Auth, Data, Identity, Link, Project, Root, fingerprint, merge, new_id};
+use tosh_core::{Data, Identity, Link, Project, Root, fingerprint, new_id};
 
 use crate::client::Client;
 use crate::{Error, Outcome, Settings, Slot, authorised, lock, save, settings};
@@ -18,7 +18,6 @@ struct Summary {
     id: String,
     owner: String,
     mine: bool,
-    editor: bool,
     sealed_key: String,
 }
 
@@ -44,7 +43,6 @@ pub struct Member {
     pub account: String,
     pub name: String,
     pub email: String,
-    pub editor: bool,
 }
 
 /// A share offered to us and not yet accepted. Nothing of it is in the vault.
@@ -53,14 +51,12 @@ pub struct Invite {
     pub id: String,
     /// As the server reports it: the contents are not signed by the sender.
     pub owner: String,
-    pub editor: bool,
     /// Of the contents described here; only these can be accepted.
     pub revision: u64,
     pub kind: Root,
     /// Groups, then what accepting would add to them.
     pub folders: Vec<String>,
     pub hosts: Vec<InvitedHost>,
-    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,7 +65,6 @@ pub struct InvitedHost {
     pub address: String,
     pub port: Option<u16>,
     pub username: String,
-    pub sign_in: &'static str,
 }
 
 impl Invite {
@@ -81,22 +76,15 @@ impl Invite {
                 address: h.address.clone(),
                 port: effective.port,
                 username: effective.username,
-                sign_in: match effective.auth {
-                    Auth::Password { .. } => "saved password",
-                    Auth::Key { .. } => "private key",
-                    Auth::Auto | Auth::Inherit => "your own SSH setup",
-                },
             }
         };
         Self {
             id: entry.id.clone(),
             owner: entry.owner.clone(),
-            editor: entry.editor,
             revision,
             kind,
             folders: contents.folders.iter().map(|f| f.name.clone()).collect(),
             hosts: contents.hosts.iter().map(host).collect(),
-            keys: contents.keys.iter().map(|k| k.name.clone()).collect(),
         }
     }
 }
@@ -156,18 +144,14 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
     };
     let link = data.shares.remove(at);
     if !link.mine {
-        let held = data.extract(&link);
-        data.apply_share(&link, &held, &Data::default(), "");
-        // Also those no longer in use in it, say after we chose a key of our own.
-        let arrived: Vec<String> = data
-            .keys
-            .iter()
-            .filter(|k| k.origin == [link.id.as_str()])
-            .map(|k| k.id.clone())
-            .collect();
-        for key in arrived {
-            // Fails, rightly, if something else still uses the key.
-            let _ = data.delete_key(&key);
+        // If we deleted the shared item ourselves, what is left is kept.
+        if data.has_root(&link) {
+            data.withdraw(&link);
+        } else {
+            data.drop_keys_of(&link.id);
+            data.shares.push(link.clone());
+            data.keep_withheld();
+            data.shares.pop();
         }
         let emptied = |p: &Project| {
             p.name == RECEIVED
@@ -177,7 +161,7 @@ fn drop_link(data: &mut Data, id: &str, agreed: Option<&Data>) {
         if let Some(project) = data.projects.iter().find(|p| emptied(p)).map(|p| p.id.clone()) {
             data.delete_project(&project);
         }
-        if let Some(agreed) = agreed {
+        if let Some(agreed) = link.base.as_deref().or(agreed) {
             data.disown(agreed);
         }
     }
@@ -234,21 +218,22 @@ fn arrival(client: &Client, identity: &Identity, entry: &Summary) -> Result<Opti
         entry.id.clone(),
         &entry.sealed_key,
         entry.owner.clone(),
-        entry.editor,
         &remote.doc,
     )?;
     Ok(arrived.map(|(link, contents)| (link, contents, remote.revision)))
 }
 
 /// Puts a new share into the vault, returning what was taken from it.
-fn add(data: &mut Data, link: Link, contents: &Data) -> Result<Data, Error> {
+fn add(data: &mut Data, mut link: Link, contents: &Data) -> Result<Data, Error> {
     if data.claims_ours(contents) {
         return Err(Error::Server(
             "not accepted, as it includes items already in your vault".into(),
         ));
     }
     let project = received_project(data);
-    let accepted = data.apply_share(&link, &Data::default(), contents, &project);
+    link.base = Some(Box::default());
+    data.receive(&mut link, contents, &project);
+    let accepted = link.base.as_deref().cloned().unwrap_or_default();
     data.shares.push(link);
     Ok(accepted)
 }
@@ -279,7 +264,6 @@ fn update(
         return Ok(Some(Invite::new(entry, revision, kind, &accepted)));
     };
 
-    link.editor = entry.editor;
     if !data(slot)?.has_root(&link) {
         // The owner deleted what was shared, or a member deleted their copy.
         let target = if link.mine { url.clone() } else { format!("{url}/members/{me}") };
@@ -291,27 +275,29 @@ fn update(
 
     let remote: Document = parse(client.call("GET", &url, None)?)?;
     let theirs = link.open(&remote.doc)?;
-    let base = settings.shares.get(&link.id).filter(|_| link.editor);
-    let (merged, agreed) = edit(slot, |d| {
-        let ours = d.publishable(&link, settings.shares.get(&link.id), &theirs);
-        // Without a common ancestor on this device, the share is the truth.
-        let merged = base.map_or_else(|| theirs.clone(), |base| merge(base, &ours, &theirs).data);
-        // The group or host exists, so it keeps its place.
-        let agreed = d.apply_share(&link, &ours, &merged, "");
-        if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
-            saved.editor = link.editor;
+    if link.mine {
+        // Only the owner writes, so there is nothing of anyone else's to take.
+        let ours = data(slot)?.published(&link);
+        if ours != theirs {
+            let body = json!({ "base": remote.revision, "doc": link.seal(&ours)? });
+            // Someone saved first, such as another of our devices: next time.
+            client.call("PUT", &url, Some(body))?;
         }
-        (merged, agreed)
-    })?;
-    if link.editor && merged != theirs {
-        let body = json!({ "base": remote.revision, "doc": link.seal(&merged)? });
-        // Someone saved first: keep the old ancestor and merge next time.
-        if client.call("PUT", &url, Some(body))?.is_none() {
-            return Ok(None);
+    } else {
+        // A share saved before the vault recorded what arrived: this device
+        // may still have it.
+        if link.base.is_none() {
+            link.base = settings.shares.get(&link.id).cloned().map(Box::new);
         }
+        edit(slot, |d| {
+            // The group or host exists, so it keeps its place.
+            d.receive(&mut link, &theirs, "");
+            if let Some(saved) = d.shares.iter_mut().find(|l| l.id == link.id) {
+                *saved = link.clone();
+            }
+        })?;
     }
-    // Not `merged`: what was turned away must not count as ever having been ours.
-    settings.shares.insert(link.id.clone(), agreed);
+    settings.shares.remove(&link.id);
     Ok(None)
 }
 
@@ -331,8 +317,8 @@ pub fn accept(slot: &Slot, path: &Path, share: &str, revision: u64) -> Result<()
     if current != revision {
         return Err(Error::Server("it changed since you looked; check it again".into()));
     }
-    let accepted = edit(slot, |d| add(d, link, &contents))??;
-    settings.shares.insert(share.into(), accepted);
+    edit(slot, |d| add(d, link, &contents))??;
+    settings.shares.remove(share);
     save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
     crate::sync(slot, path)?;
     Ok(())
@@ -385,11 +371,10 @@ pub fn share(
     kind: Root,
     root: &str,
     person: &Person,
-    editor: bool,
 ) -> Result<(), Error> {
     // Publishes our key and brings the vault up to date first.
     crate::sync(slot, path)?;
-    let (mut settings, client) = account(slot, path)?;
+    let (settings, client) = account(slot, path)?;
     let (identity, me) = publish(slot, &client)?;
     if person.account == me {
         return Err(Error::Server("that is your own account".into()));
@@ -399,24 +384,30 @@ pub fn share(
         Some(link) if link.mine => link.clone(),
         Some(link) => return Err(Error::Server(format!("only {} can share this", link.owner))),
         None => {
+            let candidate = Link::new(String::new(), kind, root.into(), String::new());
+            let contents = vault.extract(&candidate);
+            let mut items = contents.folders.iter().map(|f| &f.id).chain(contents.hosts.iter().map(|h| &h.id));
+            if items.any(|id| vault.is_received(id)) {
+                return Err(Error::Server("this includes something shared with you, which only its owner can share".into()));
+            }
             if vault.overlaps_share(kind, root) {
                 return Err(Error::Server("part of this is already shared".into()));
             }
             let link = Link::new(new_id(), kind, root.into(), String::new());
-            let contents = vault.extract(&link);
+            let contents = vault.published(&link);
             let body = json!({
                 "id": link.id,
                 "sealed_key": link.key_for(&identity.public_key()?)?,
                 "doc": link.seal(&contents)?,
             });
             parse::<serde_json::Value>(client.call("POST", "/v1/shares", Some(body))?)?;
-            settings.shares.insert(link.id.clone(), contents);
             edit(slot, |d| d.shares.push(link.clone()))?;
             save(lock(slot).as_ref().ok_or(Error::Locked)?, path, &settings)?;
             link
         }
     };
-    let body = json!({ "editor": editor, "sealed_key": link.key_for(&person.public_key)? });
+    // `editor` is for a server not yet updated, which asks for it.
+    let body = json!({ "editor": false, "sealed_key": link.key_for(&person.public_key)? });
     client.call("PUT", &format!("/v1/shares/{}/members/{}", link.id, person.account), Some(body))?;
     crate::sync(slot, path)?;
     Ok(())

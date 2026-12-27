@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use tosh_core::{Auth, Data, Error, Folder, Host, Project, Snippet, SshKey, Vault, new_id};
+use tosh_core::{Endpoint, Auth, Data, Error, Folder, Host, Project, Snippet, SshKey, Vault, new_id};
 use tosh_ssh::Zeroizing;
 
 use crate::AppState;
@@ -127,7 +127,18 @@ struct ShareView {
     root: String,
     owner: String,
     mine: bool,
-    editor: bool,
+    /// Shared items we have changed here, which only we see.
+    changed: Vec<String>,
+    /// Hosts whose address our password or key has not been allowed at.
+    withheld: Vec<WithheldView>,
+}
+
+#[derive(Serialize)]
+struct WithheldView {
+    host: String,
+    label: String,
+    address: String,
+    port: u16,
 }
 
 /// A group without its saved password.
@@ -234,7 +245,21 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
                     root: l.root.clone(),
                     owner: l.owner.clone(),
                     mine: l.mine,
-                    editor: l.editor,
+                    changed: data.changed(l),
+                    withheld: data
+                        .hosts
+                        .iter()
+                        .filter(|h| l.base.as_ref().is_some_and(|b| b.hosts.iter().any(|s| s.id == h.id)))
+                        .filter_map(|h| {
+                            let to = data.withheld(h)?;
+                            Some(WithheldView {
+                                host: h.id.clone(),
+                                label: h.label.clone(),
+                                address: to.address,
+                                port: to.port,
+                            })
+                        })
+                        .collect(),
                 })
                 .collect(),
             fingerprint: data
@@ -243,6 +268,24 @@ pub(crate) fn get_tree(state: State<'_, AppState>) -> Reply<Tree> {
                 .and_then(|i| i.public_key().ok())
                 .and_then(|k| tosh_core::fingerprint(&k).ok()),
         })
+    })
+}
+
+/// Puts a shared item, or the whole share, back to what its owner sent.
+#[tauri::command]
+pub(crate) fn share_reset(state: State<'_, AppState>, share: String, item: Option<String>) -> Reply<()> {
+    update(&state, |data| {
+        data.reset(&share, item.as_deref());
+        Ok(())
+    })
+}
+
+/// Sends our password or key to a shared host, at the address the user was shown.
+#[tauri::command]
+pub(crate) fn share_allow(state: State<'_, AppState>, host: String, address: String, port: u16) -> Reply<()> {
+    update(&state, |data| {
+        data.allow(&host, &Endpoint { address, port });
+        Ok(())
     })
 }
 
@@ -291,6 +334,7 @@ pub(crate) fn save_folder(state: State<'_, AppState>, folder: FolderInput) -> Re
             None | Some(AuthInput::Inherit) => None,
             Some(input) => Some(input.into_auth(previous)?),
         };
+        let before = data.clone();
         data.upsert_folder(Folder {
             id: folder.id.unwrap_or_else(new_id),
             project_id: folder.project_id,
@@ -302,6 +346,7 @@ pub(crate) fn save_folder(state: State<'_, AppState>, folder: FolderInput) -> Re
             mosh: folder.mosh,
             tmux: folder.tmux,
         });
+        data.trust_edits(&before);
         Ok(())
     })
 }
@@ -407,6 +452,7 @@ pub(crate) fn save_host(state: State<'_, AppState>, host: HostInput) -> Reply<()
     update(&state, |data| {
         let previous = data.hosts.iter().find(|h| Some(&h.id) == host.id.as_ref());
         let auth = host.auth.into_auth(previous.map(|h| h.auth.clone()))?;
+        let before = data.clone();
         data.upsert_host(Host {
             id: host.id.unwrap_or_else(new_id),
             project_id: host.project_id,
@@ -419,6 +465,7 @@ pub(crate) fn save_host(state: State<'_, AppState>, host: HostInput) -> Reply<()
             mosh: host.mosh,
             tmux: host.tmux,
         });
+        data.trust_edits(&before);
         Ok(())
     })
 }
