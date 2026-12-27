@@ -44,7 +44,8 @@ Then in Tosh open **Sync**, or on a new device sign in on the first screen: Tosh
 
 Accounts signed in through OIDC can share encrypted documents (`/v1/me`, `/v1/people`,
 `/v1/shares`); token accounts get 403. Devices encrypt each document and seal its key for
-every member, so the server only holds ciphertext.
+every member, so the server only holds ciphertext. Only a share's owner can write to it; members
+read. Shares carry no passwords or private keys.
 
 - **The identity provider must control emails.** People are found by the `email` claim. Unless
   you require verification (below), `email_verified` is not checked: do not let users set or
@@ -72,7 +73,7 @@ With it on:
 
 - Other accounts get 422 from every sharing route, including shares they already belong to.
   The app skips sharing when syncing, and keeps its local copies.
-- An unverified account's edits to shares are not uploaded, so other members do not see them.
+- An unverified owner's changes to their shares are not uploaded, so members do not see them.
 - Accounts published before this setting existed are not found, and cannot be added, until their
   app has synced once.
 - Turning it on does not remove anyone from a share. If users could set unverified emails before,

@@ -5,7 +5,7 @@
 //! between members; the key reaches each of them sealed to their public key,
 //! so the server can read neither.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
@@ -54,8 +54,22 @@ pub struct Link {
     pub root: String,
     pub owner: String,
     pub mine: bool,
-    pub editor: bool,
     key: String,
+    /// What the owner last sent, for a share received from someone else. What
+    /// differs from it here is our own change, and is never sent anywhere.
+    /// `None` for our own shares, and for one saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Box<Data>>,
+    /// Where we have agreed our own password or key may be sent, by host. The
+    /// owner chooses the address, so a change to it has to be allowed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted: BTreeMap<String, Endpoint>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub address: String,
+    pub port: u16,
 }
 
 impl Zeroize for Link {
@@ -110,8 +124,9 @@ impl Link {
             root,
             owner,
             mine: true,
-            editor: true,
             key: BASE64.encode(Zeroizing::new(crypto::random::<32>()).as_ref()),
+            base: None,
+            trusted: BTreeMap::new(),
         }
     }
 
@@ -122,7 +137,6 @@ impl Link {
         id: String,
         sealed_key: &str,
         owner: String,
-        editor: bool,
         doc: &str,
     ) -> Result<Option<(Self, Data)>> {
         let key = Zeroizing::new(
@@ -137,10 +151,13 @@ impl Link {
             root: String::new(),
             owner,
             mine: false,
-            editor,
             key: BASE64.encode(&key),
+            base: None,
+            trusted: BTreeMap::new(),
         };
-        let contents = link.open(doc)?;
+        let mut contents = link.open(doc)?;
+        // Whatever the sender put in it, no secret of theirs is taken.
+        contents.without_secrets();
         // A shared group is the one without a parent; a shared host has no group.
         if let Some(folder) = contents.folders.iter().find(|f| f.parent_id.is_none()) {
             link.kind = Root::Folder;
@@ -216,14 +233,6 @@ impl Data {
         }
     }
 
-    /// Whether leaving the shared item without a credential would make `extract`
-    /// add one of the owner's groups' that the share did not already carry.
-    fn would_add_secret(&self, above: Option<&str>, shared: Option<&Auth>) -> bool {
-        let mut taken = Folder::default();
-        self.settle(above, &mut taken);
-        matches!(taken.auth, Some(Auth::Password { .. } | Auth::Key { .. })) && taken.auth.as_ref() != shared
-    }
-
     /// The part of the vault a share covers, independent of where this member
     /// keeps it. Empty once the shared group or host is gone. Only the owner's
     /// groups add to it: a member's own defaults and secrets stay theirs.
@@ -282,49 +291,31 @@ impl Data {
         part
     }
 
-    /// What this vault may send back to a share: `extract`, but a member's own
-    /// keys and passwords stay with them. A key counts as the share's if it
-    /// arrived through it or the share already carries it, a password only if
-    /// the share has it on the same item, in `base` (as last agreed) or
-    /// `theirs` (as it is now). An item using any other keeps the sign-in the
-    /// share has for it, or the automatic one.
-    pub fn publishable(&self, link: &Link, base: Option<&Data>, theirs: &Data) -> Data {
+    /// What the owner of a share sends to its members: `extract` without any
+    /// password or key. Each person signs in with their own.
+    pub fn published(&self, link: &Link) -> Data {
         let mut part = self.extract(link);
-        if link.mine {
-            return part;
-        }
-        let shared: Vec<&Data> = base.into_iter().chain([theirs]).collect();
-        let own: HashSet<&str> = self
-            .keys
-            .iter()
-            .filter(|k| !k.origin.contains(&link.id))
-            .filter(|k| !shared.iter().any(|d| d.keys.iter().any(|c| c.id == k.id)))
-            .map(|k| k.id.as_str())
-            .collect();
-        // `agreed` is what the share has on the same item.
-        let is_own = |auth: &Auth, agreed: &[&Auth]| match auth {
-            Auth::Key { key_id } => own.contains(key_id.as_str()),
-            Auth::Password { .. } => !agreed.contains(&auth),
-            Auth::Inherit | Auth::Auto => false,
-        };
-        for host in &mut part.hosts {
-            let found = shared.iter().filter_map(|d| d.hosts.iter().find(|h| h.id == host.id));
-            let agreed: Vec<&Auth> = found.map(|h| &h.auth).collect();
-            if is_own(&host.auth, &agreed) {
-                host.auth = agreed.first().map_or(Auth::Auto, |a| (*a).clone());
-            }
-        }
-        for folder in &mut part.folders {
-            let found = shared.iter().filter_map(|d| d.folders.iter().find(|f| f.id == folder.id));
-            let before: Vec<Option<&Auth>> = found.map(|f| f.auth.as_ref()).collect();
-            let agreed: Vec<&Auth> = before.iter().copied().flatten().collect();
-            if folder.auth.as_ref().is_some_and(|a| is_own(a, &agreed)) {
-                folder.auth = before.first().and_then(|a| a.cloned());
-            }
-        }
-        let sources: Vec<&Data> = [self].into_iter().chain(shared).collect();
-        part.keys = keys_used(&part, &sources);
+        part.without_secrets();
+        part.folders.retain(|f| !self.is_received(&f.id));
+        part.hosts.retain(|h| !self.is_received(&h.id));
         part
+    }
+
+    /// Leaves sign-ins unset where a password or key was, so that a member's own
+    /// choice applies there.
+    pub fn without_secrets(&mut self) {
+        let secret = |auth: &Auth| matches!(auth, Auth::Password { .. } | Auth::Key { .. });
+        for host in &mut self.hosts {
+            if secret(&host.auth) {
+                host.auth = Auth::Inherit;
+            }
+        }
+        for folder in &mut self.folders {
+            if folder.auth.as_ref().is_some_and(secret) {
+                folder.auth = None;
+            }
+        }
+        self.keys.clear();
     }
 
     pub fn has_root(&self, link: &Link) -> bool {
@@ -353,15 +344,15 @@ impl Data {
         let host = |h: &Host| self.hosts.iter().any(|own| own.id == h.id);
         contents.folders.iter().any(folder)
             || contents.hosts.iter().any(host)
-            || contents.keys.iter().any(|k| self.claims_key(k))
     }
 
-    /// Whether `key` takes the ID of a key of ours without holding its secret.
-    /// The same key arriving again, say in a second share, is not a claim.
-    fn claims_key(&self, key: &SshKey) -> bool {
-        self.keys
+    /// Whether the item is one that someone else shares with us, wherever we
+    /// have since moved it.
+    pub fn is_received(&self, id: &str) -> bool {
+        self.shares
             .iter()
-            .any(|own| own.id == key.id && (own.private_key != key.private_key || own.passphrase != key.passphrase))
+            .filter_map(|l| l.base.as_deref())
+            .any(|b| b.folders.iter().any(|f| f.id == id) || b.hosts.iter().any(|h| h.id == id))
     }
 
     /// Gives new IDs to what is left here of a share that has ended, such as
@@ -394,157 +385,385 @@ impl Data {
     }
 
     /// Someone else wrote `after`, so only what stays inside the share is
-    /// taken from it: nothing may replace, move into or use what is outside.
+    /// taken from it: nothing may replace or move into what is outside.
     fn confined(&self, link: &Link, before: &Data, after: &Data) -> Data {
         let mut part = after.clone();
+        part.without_secrets();
         let folder_outside = |id: &str| self.folders.iter().any(|f| f.id == id) && !before.folders.iter().any(|f| f.id == id);
         let host_outside = |id: &str| self.hosts.iter().any(|h| h.id == id) && !before.hosts.iter().any(|h| h.id == id);
         part.folders.retain(|f| !folder_outside(&f.id));
         part.hosts.retain(|h| !host_outside(&h.id));
-        part.keys
-            .retain(|k| before.keys.iter().any(|b| b.id == k.id) || !self.claims_key(k));
-        // Where a key came from is for us to record, not for the sender to say.
-        part.keys.iter_mut().for_each(|k| k.origin.clear());
         let folders: Vec<String> = part.folders.iter().map(|f| f.id.clone()).collect();
-        let keys: Vec<String> = part.keys.iter().map(|k| k.id.clone()).collect();
         let inside = |id: &Option<String>| id.as_ref().is_some_and(|id| folders.contains(id));
         part.folders.retain(|f| f.id == link.root || inside(&f.parent_id));
         part.hosts.retain(|h| h.id == link.root || inside(&h.folder_id));
-        let allowed = |auth: &Auth| !matches!(auth, Auth::Key { key_id } if !keys.contains(key_id));
-        part.hosts.retain(|h| allowed(&h.auth));
-        part.folders.retain(|f| f.auth.as_ref().is_none_or(allowed));
         part
     }
 
-    /// Brings this vault's copy of a share from `before` (as extracted) to
-    /// `after`. Only what differs is written, so settings the owner inherits
-    /// stay inherited. New arrivals go to `project`. A member who unsets the
-    /// shared item's credential does not get the owner's group's instead: it
-    /// becomes `Auto`. Returns what of `after`
-    /// was accepted: only that may be remembered as agreed.
-    pub fn apply_share(&mut self, link: &Link, before: &Data, after: &Data, project: &str) -> Data {
-        let place = match link.kind {
-            Root::Folder => self
-                .folders
-                .iter()
-                .find(|f| f.id == link.root)
-                .map(|f| (f.project_id.clone(), f.parent_id.clone())),
-            Root::Host => self
-                .hosts
-                .iter()
-                .find(|h| h.id == link.root)
-                .map(|h| (h.project_id.clone(), h.folder_id.clone())),
+    /// Brings our copy of a received share up to `theirs`, field by field: what
+    /// we changed ourselves stays, everything else follows the owner. `link`
+    /// records what arrived; the caller keeps it. New shares go to `project`.
+    pub fn receive(&mut self, link: &mut Link, theirs: &Data, project: &str) {
+        // With no record of what arrived before, nothing here can be told apart
+        // from our own changes, so none of it is replaced or removed.
+        let unrecorded = link.base.is_none();
+        let before = link.base.as_deref().cloned().unwrap_or_else(|| self.extract(link));
+        let first = before.folders.is_empty() && before.hosts.is_empty();
+        let after = self.confined(link, &before, theirs);
+        let project = self.project_of(link).unwrap_or_else(|| project.into());
+        // Saved by a version that did not ask: where we connect now is allowed.
+        if link.trusted.is_empty() {
+            self.trust_hosts(link, &before);
+        }
+
+        for new in &after.folders {
+            let old = before.folders.iter().find(|f| f.id == new.id);
+            let mine = self.folders.iter().find(|f| f.id == new.id);
+            let next = match (old, mine) {
+                (Some(_), Some(_)) if unrecorded => continue,
+                (Some(old), Some(mine)) => merge_folder(mine, old, new, new.id == link.root),
+                // We deleted it.
+                (Some(_), None) => continue,
+                (None, _) => Folder {
+                    project_id: project.clone(),
+                    ..new.clone()
+                },
+            };
+            self.upsert_folder(next);
+        }
+        for new in &after.hosts {
+            let old = before.hosts.iter().find(|h| h.id == new.id);
+            let mine = self.hosts.iter().find(|h| h.id == new.id);
+            let next = match (old, mine) {
+                (Some(_), Some(_)) if unrecorded => continue,
+                (Some(old), Some(mine)) => merge_host(mine, old, new, new.id == link.root),
+                (Some(_), None) => continue,
+                (None, _) => Host {
+                    project_id: project.clone(),
+                    ..new.clone()
+                },
+            };
+            self.upsert_host(next);
+        }
+
+        if !unrecorded {
+            for host in &before.hosts {
+                if !after.hosts.iter().any(|h| h.id == host.id) {
+                    self.delete_host(&host.id);
+                }
+            }
+            // Anything of one's own left inside a removed group moves up, not away.
+            for folder in &before.folders {
+                if !after.folders.iter().any(|f| f.id == folder.id) {
+                    self.delete_folder(&folder.id);
+                }
+            }
+        }
+        // Members see the owner's order, but keep their own while it is unchanged.
+        let order = |d: &Data| {
+            let folders = d.folders.iter().map(|f| f.id.clone());
+            folders.chain(d.hosts.iter().map(|h| h.id.clone())).collect::<Vec<_>>()
         };
-        let (project, above) = place.unwrap_or_else(|| (project.into(), None));
-        let accepted = self.confined(link, before, after);
-        let after = &accepted;
-
-        for folder in &after.folders {
-            if before.folders.contains(folder) {
-                continue;
-            }
-            let mut folder = folder.clone();
-            folder.project_id.clone_from(&project);
-            if !link.mine
-                && let Some(own) = self.folders.iter().find(|f| f.id == folder.id)
-                && before.folders.iter().any(|b| b.id == folder.id && b.auth == folder.auth && b.auth != own.auth)
-            {
-                folder.auth.clone_from(&own.auth);
-            }
-            if folder.id == link.root {
-                folder.parent_id.clone_from(&above);
-                let shared = before.folders.iter().find(|f| f.id == folder.id).and_then(|f| f.auth.as_ref());
-                if link.mine
-                    && matches!(folder.auth, None | Some(Auth::Inherit))
-                    && self.would_add_secret(above.as_deref(), shared)
-                {
-                    folder.auth = Some(Auth::Auto);
-                }
-            }
-            self.upsert_folder(folder);
+        if order(&before) != order(&after) {
+            reorder(&mut self.folders, &after.folders, |f| &f.id);
+            reorder(&mut self.hosts, &after.hosts, |h| &h.id);
         }
-        for host in &after.hosts {
-            if before.hosts.contains(host) {
-                continue;
-            }
-            let mut host = host.clone();
-            host.project_id.clone_from(&project);
-            // A member's own key stays in place until the sharer changes the sign-in.
-            if !link.mine
-                && let Some(own) = self.hosts.iter().find(|h| h.id == host.id)
-                && before.hosts.iter().any(|b| b.id == host.id && b.auth == host.auth && b.auth != own.auth)
-            {
-                host.auth = own.auth.clone();
-            }
-            if host.id == link.root {
-                host.folder_id.clone_from(&above);
-                let shared = before.hosts.iter().find(|h| h.id == host.id).map(|h| &h.auth);
-                if link.mine && matches!(host.auth, Auth::Inherit) && self.would_add_secret(above.as_deref(), shared) {
-                    host.auth = Auth::Auto;
-                }
-            }
-            self.upsert_host(host);
+        link.base = Some(Box::new(after.clone()));
+        self.tidy(link);
+        // Accepted as shown, addresses included.
+        if first {
+            self.trust_hosts(link, &after);
         }
-        // Keys are never edited, so one already here is never replaced.
-        for key in &after.keys {
-            match self.keys.iter_mut().find(|k| k.id == key.id) {
-                None => {
-                    let mut key = key.clone();
-                    if !link.mine {
-                        key.origin = vec![link.id.clone()];
-                    }
-                    self.keys.push(key);
-                }
-                // A key we hold with no record stays unrecorded: it may be our own.
-                Some(held) => {
-                    if !link.mine && !held.origin.is_empty() && !held.origin.contains(&link.id) {
-                        held.origin.push(link.id.clone());
-                    }
-                }
-            }
-        }
-
-        for host in &before.hosts {
-            if !after.hosts.iter().any(|h| h.id == host.id) {
-                self.delete_host(&host.id);
-            }
-        }
-        // Anything of one's own left inside a removed group moves up, not away.
-        for folder in &before.folders {
-            if !after.folders.iter().any(|f| f.id == folder.id) {
-                self.delete_folder(&folder.id);
-            }
-        }
-        // The owner's keys are their own: a member cannot get one deleted. Nor
-        // does a member lose a key that did not arrive with this share.
-        if !link.mine {
-            for key in &before.keys {
-                let arrived = |k: &SshKey| k.id == key.id && k.origin.contains(&link.id);
-                if !after.keys.iter().any(|k| k.id == key.id) && self.keys.iter().any(arrived) {
-                    // Fails, rightly, if something else still uses the key.
-                    let _ = self.delete_key(&key.id);
-                }
-            }
-        }
-        // Members see one order, so their copies compare equal.
-        reorder(&mut self.folders, &after.folders, |f| &f.id);
-        reorder(&mut self.hosts, &after.hosts, |h| &h.id);
-        reorder(&mut self.keys, &after.keys, |k| &k.id);
-        accepted
+        self.drop_keys_of(&link.id);
     }
 
-    /// Refuses a change to anything this vault may only view.
-    pub(crate) fn check_read_only(&self, changed: &Data) -> Result<()> {
-        for link in self.shares.iter().filter(|l| !l.editor) {
-            if self.extract(link) != changed.extract(link) {
-                return Err(Error::Invalid(format!(
-                    "{} shared this with you to use, not to change",
-                    link.owner
-                )));
+    fn endpoint(&self, host: &Host) -> Endpoint {
+        Endpoint {
+            address: host.address.clone(),
+            port: self.inherited(host).port.unwrap_or(22),
+        }
+    }
+
+    /// Records where each host of `shared` that we hold connects now.
+    fn trust_hosts(&self, link: &mut Link, shared: &Data) {
+        for host in &self.hosts {
+            if shared.hosts.iter().any(|h| h.id == host.id) {
+                link.trusted.insert(host.id.clone(), self.endpoint(host));
             }
         }
-        Ok(())
     }
+
+    /// The received share a host belongs to, wherever we have since moved it.
+    fn received_link(&self, host: &str) -> Option<&Link> {
+        let holds = |l: &&Link| l.base.as_ref().is_some_and(|b| b.hosts.iter().any(|h| h.id == host));
+        self.shares.iter().filter(|l| !l.mine).find(holds)
+    }
+
+    /// Where a shared host now connects, if our password or key for it has not
+    /// been allowed there. Until it is, neither is sent.
+    pub fn withheld(&self, host: &Host) -> Option<Endpoint> {
+        let link = self.received_link(&host.id)?;
+        if !matches!(self.inherited(host).auth, Auth::Password { .. } | Auth::Key { .. }) {
+            return None;
+        }
+        let now = self.endpoint(host);
+        (link.trusted.get(&host.id) != Some(&now)).then_some(now)
+    }
+
+    /// Allows our sign-in for a host at `to`, if that is still where it connects.
+    pub fn allow(&mut self, host: &str, to: &Endpoint) {
+        if !self.hosts.iter().any(|h| h.id == host && &self.endpoint(h) == to) {
+            return;
+        }
+        let Some(share) = self.received_link(host).map(|l| l.id.clone()) else {
+            return;
+        };
+        if let Some(link) = self.shares.iter_mut().find(|l| l.id == share) {
+            link.trusted.insert(host.into(), to.clone());
+        }
+    }
+
+    /// Call after the user edits a host or group, with the vault as it was:
+    /// where they typed an address or port, or chose a password or key, they
+    /// have allowed it.
+    pub fn trust_edits(&mut self, before: &Data) {
+        let edited: Vec<(String, Endpoint)> = self
+            .hosts
+            .iter()
+            .filter(|h| {
+                let Some(was) = before.hosts.iter().find(|b| b.id == h.id) else {
+                    return false;
+                };
+                let secret = |auth: &Auth| matches!(auth, Auth::Password { .. } | Auth::Key { .. });
+                let auth = self.inherited(h).auth;
+                before.endpoint(was) != self.endpoint(h) || (secret(&auth) && auth != before.inherited(was).auth)
+            })
+            .map(|h| (h.id.clone(), self.endpoint(h)))
+            .collect();
+        for (host, to) in edited {
+            self.allow(&host, &to);
+        }
+    }
+
+    /// Before what is left of a share becomes our own: a sign-in not yet allowed
+    /// must not start being sent because of that.
+    pub fn keep_withheld(&mut self) {
+        let held: Vec<String> = self
+            .hosts
+            .iter()
+            .filter(|h| self.withheld(h).is_some())
+            .map(|h| h.id.clone())
+            .collect();
+        for host in self.hosts.iter_mut().filter(|h| held.contains(&h.id)) {
+            host.auth = Auth::Auto;
+        }
+    }
+
+    /// The project we keep a share in.
+    fn project_of(&self, link: &Link) -> Option<String> {
+        match link.kind {
+            Root::Folder => self.folders.iter().find(|f| f.id == link.root).map(|f| f.project_id.clone()),
+            Root::Host => self.hosts.iter().find(|h| h.id == link.root).map(|h| h.project_id.clone()),
+        }
+    }
+
+    /// Our moves and the owner's can together leave a shared item in a group
+    /// that is gone, or groups inside one another. Those go back under the root.
+    fn tidy(&mut self, link: &Link) {
+        let Some(base) = link.base.as_deref() else { return };
+        let Some(project) = self.project_of(link) else { return };
+        let root = (link.kind == Root::Folder).then(|| link.root.clone());
+        let mut above = self.folders.iter().find(|f| f.id == link.root).and_then(|f| f.parent_id.clone());
+        for _ in 0..self.folders.len() {
+            let Some(id) = above else { break };
+            if base.folders.iter().any(|f| f.id == id) {
+                if let Some(top) = self.folders.iter_mut().find(|f| f.id == link.root) {
+                    top.parent_id = None;
+                }
+                break;
+            }
+            above = self.folders.iter().find(|f| f.id == id).and_then(|f| f.parent_id.clone());
+        }
+        for shared in &base.folders {
+            let Some(at) = self.folders.iter().position(|f| f.id == shared.id) else {
+                continue;
+            };
+            if shared.id == link.root {
+                continue;
+            }
+            let mut next = self.folders[at].parent_id.clone();
+            let mut sound = true;
+            for step in 0..=self.folders.len() {
+                let Some(id) = &next else { break };
+                match self.folders.iter().find(|f| &f.id == id) {
+                    Some(parent) if parent.id != shared.id && step < self.folders.len() => {
+                        next.clone_from(&parent.parent_id);
+                    }
+                    _ => {
+                        sound = false;
+                        break;
+                    }
+                }
+            }
+            if !sound {
+                self.folders[at].parent_id.clone_from(&root);
+                self.folders[at].project_id.clone_from(&project);
+            }
+        }
+        // Everything is in the project of the group it sits in.
+        for _ in 0..self.folders.len() {
+            let projects: HashMap<String, String> =
+                self.folders.iter().map(|f| (f.id.clone(), f.project_id.clone())).collect();
+            for folder in &mut self.folders {
+                if let Some(project) = folder.parent_id.as_ref().and_then(|p| projects.get(p)) {
+                    folder.project_id.clone_from(project);
+                }
+            }
+        }
+        let projects: HashMap<String, String> =
+            self.folders.iter().map(|f| (f.id.clone(), f.project_id.clone())).collect();
+        for host in &mut self.hosts {
+            let Some(folder) = &host.folder_id else { continue };
+            match projects.get(folder) {
+                Some(found) => host.project_id.clone_from(found),
+                None if base.hosts.iter().any(|h| h.id == host.id) => {
+                    host.folder_id.clone_from(&root);
+                    host.project_id.clone_from(&project);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Removes what arrived through a share that has ended or lost its keys.
+    /// A key still in use stays.
+    pub fn drop_keys_of(&mut self, share: &str) {
+        let mut arrived = Vec::new();
+        for key in &mut self.keys {
+            if key.origin == [share] {
+                arrived.push(key.id.clone());
+            } else {
+                key.origin.retain(|s| s != share);
+            }
+        }
+        for key in arrived {
+            let _ = self.delete_key(&key);
+        }
+    }
+
+    /// Takes a received share out of this vault. What we added to it ourselves
+    /// stays, moving up out of any group that goes.
+    pub fn withdraw(&mut self, link: &Link) {
+        let held = link.base.as_deref().cloned().unwrap_or_else(|| self.extract(link));
+        for host in &held.hosts {
+            self.delete_host(&host.id);
+        }
+        for folder in &held.folders {
+            self.delete_folder(&folder.id);
+        }
+        self.drop_keys_of(&link.id);
+    }
+
+    /// The shared items that differ here from what the owner sent, including
+    /// ones we deleted.
+    pub fn changed(&self, link: &Link) -> Vec<String> {
+        let Some(base) = link.base.as_deref() else { return Vec::new() };
+        let folders = base.folders.iter().filter(|shared| {
+            let mine = self.folders.iter().find(|f| f.id == shared.id);
+            mine.is_none_or(|mine| mine != &reset_folder(mine, shared, shared.id == link.root))
+        });
+        let hosts = base.hosts.iter().filter(|shared| {
+            let mine = self.hosts.iter().find(|h| h.id == shared.id);
+            mine.is_none_or(|mine| mine != &reset_host(mine, shared, shared.id == link.root))
+        });
+        folders.map(|f| f.id.clone()).chain(hosts.map(|h| h.id.clone())).collect()
+    }
+
+    /// Puts `item`, or with `None` the whole share, back to what the owner sent.
+    /// Only the whole share brings back what we deleted.
+    pub fn reset(&mut self, share: &str, item: Option<&str>) {
+        let Some(link) = self.shares.iter().find(|l| l.id == share && !l.mine).cloned() else {
+            return;
+        };
+        let (Some(base), Some(project)) = (link.base.as_deref(), self.project_of(&link)) else {
+            return;
+        };
+        for shared in base.folders.iter().filter(|f| item.is_none_or(|id| id == f.id)) {
+            let next = match self.folders.iter().find(|f| f.id == shared.id) {
+                Some(mine) => reset_folder(mine, shared, shared.id == link.root),
+                None if item.is_none() => Folder {
+                    project_id: project.clone(),
+                    ..shared.clone()
+                },
+                None => continue,
+            };
+            self.upsert_folder(next);
+        }
+        for shared in base.hosts.iter().filter(|h| item.is_none_or(|id| id == h.id)) {
+            let next = match self.hosts.iter().find(|h| h.id == shared.id) {
+                Some(mine) => reset_host(mine, shared, shared.id == link.root),
+                None if item.is_none() => Host {
+                    project_id: project.clone(),
+                    ..shared.clone()
+                },
+                None => continue,
+            };
+            self.upsert_host(next);
+        }
+        self.tidy(&link);
+    }
+}
+
+/// Ours where we changed it, theirs otherwise.
+fn pick<T: Clone + PartialEq>(mine: &T, before: &T, theirs: &T) -> T {
+    if mine == before { theirs.clone() } else { mine.clone() }
+}
+
+/// Where we keep the shared group itself is ours alone.
+fn merge_folder(mine: &Folder, before: &Folder, theirs: &Folder, root: bool) -> Folder {
+    Folder {
+        id: mine.id.clone(),
+        project_id: mine.project_id.clone(),
+        parent_id: if root {
+            mine.parent_id.clone()
+        } else {
+            pick(&mine.parent_id, &before.parent_id, &theirs.parent_id)
+        },
+        name: pick(&mine.name, &before.name, &theirs.name),
+        username: pick(&mine.username, &before.username, &theirs.username),
+        port: pick(&mine.port, &before.port, &theirs.port),
+        auth: pick(&mine.auth, &before.auth, &theirs.auth),
+        mosh: pick(&mine.mosh, &before.mosh, &theirs.mosh),
+        tmux: pick(&mine.tmux, &before.tmux, &theirs.tmux),
+    }
+}
+
+fn merge_host(mine: &Host, before: &Host, theirs: &Host, root: bool) -> Host {
+    Host {
+        id: mine.id.clone(),
+        project_id: mine.project_id.clone(),
+        folder_id: if root {
+            mine.folder_id.clone()
+        } else {
+            pick(&mine.folder_id, &before.folder_id, &theirs.folder_id)
+        },
+        label: pick(&mine.label, &before.label, &theirs.label),
+        address: pick(&mine.address, &before.address, &theirs.address),
+        port: pick(&mine.port, &before.port, &theirs.port),
+        username: pick(&mine.username, &before.username, &theirs.username),
+        auth: pick(&mine.auth, &before.auth, &theirs.auth),
+        mosh: pick(&mine.mosh, &before.mosh, &theirs.mosh),
+        tmux: pick(&mine.tmux, &before.tmux, &theirs.tmux),
+    }
+}
+
+fn reset_folder(mine: &Folder, shared: &Folder, root: bool) -> Folder {
+    // Merging with what we hold as the ancestor takes everything of theirs.
+    merge_folder(mine, mine, shared, root)
+}
+
+fn reset_host(mine: &Host, shared: &Host, root: bool) -> Host {
+    merge_host(mine, mine, shared, root)
 }
 
 /// The keys that `part`'s hosts and groups sign in with, taken from the first

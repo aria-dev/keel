@@ -169,12 +169,16 @@ fn only_members_can_use_a_share_and_only_as_far_as_their_role() {
     assert_eq!(f.call(&viewer, "PUT", &member(&viewer_id), Some(access.clone())).0, 403);
     assert_eq!(f.call(&viewer, "DELETE", &member(&editor_id), None).0, 403);
 
-    // Editors write, against the latest revision, but do not manage members.
+    // An older app may still ask for an editor: they are a reader like any other.
+    assert_eq!(f.call(&editor, "PUT", &share, Some(change.clone())).0, 403);
+    assert_eq!(f.call(&editor, "GET", "/v1/shares", None).1[0]["editor"], json!(false));
+
+    // Only the owner writes, against the latest revision.
     assert_eq!(
-        f.call(&editor, "PUT", &share, Some(change.clone())),
+        f.call(&owner, "PUT", &share, Some(change.clone())),
         (200, json!({ "revision": 2 }))
     );
-    assert_eq!(f.call(&editor, "PUT", &share, Some(change.clone())).0, 409);
+    assert_eq!(f.call(&owner, "PUT", &share, Some(change.clone())).0, 409);
     assert_eq!(f.call(&editor, "PUT", &member(&viewer_id), Some(access.clone())).0, 403);
     assert_eq!(f.call(&editor, "DELETE", &member(&owner_id), None).0, 403);
     assert_eq!(f.call(&editor, "DELETE", &share, None).0, 403);
@@ -197,7 +201,7 @@ fn only_members_can_use_a_share_and_only_as_far_as_their_role() {
     assert_eq!(f.call(&viewer, "GET", "/v1/shares", None), (200, json!([])));
     assert_eq!(f.call(&editor, "DELETE", &member(&editor_id), None).0, 204);
     assert_eq!(
-        f.call(&editor, "PUT", &share, Some(json!({ "base": 2, "doc": "x" }))).0,
+        f.call(&editor, "GET", &share, None).0,
         404
     );
 

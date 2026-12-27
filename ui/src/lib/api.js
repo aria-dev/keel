@@ -35,7 +35,9 @@ export const api = {
   syncConnect: (server, token, password, recordActivity) =>
     invoke('sync_connect', { server, token, password, recordActivity }),
   shareFind: (email) => invoke('share_find', { email }),
-  shareAdd: (kind, root, person, editor) => invoke('share_add', { kind, root, person, editor }),
+  shareAdd: (kind, root, person) => invoke('share_add', { kind, root, person }),
+  shareReset: (share, item) => invoke('share_reset', { share, item }),
+  shareAllow: (host, address, port) => invoke('share_allow', { host, address, port }),
   shareMembers: (share) => invoke('share_members', { share }),
   shareRemove: (share, member) => invoke('share_remove', { share, member }),
   shareLeave: (share) => invoke('share_leave', { share }),

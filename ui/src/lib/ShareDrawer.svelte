@@ -9,7 +9,6 @@
 
   let email = $state('');
   let person = $state(null);
-  let editor = $state(false);
   let members = $state([]);
   let error = $state('');
   let busy = $state(false);
@@ -45,7 +44,7 @@
         if (email === asked) person = found;
         return;
       }
-      await changing(() => api.shareAdd(item.kind, item.id, person, editor));
+      await changing(() => api.shareAdd(item.kind, item.id, person));
       person = null;
       email = '';
     });
@@ -61,14 +60,23 @@
   }
 
   async function remove(member) {
-    const detail = 'Their copy is removed at their next sync. Change any password or key they have already seen.';
+    const detail = 'Their copy is removed at their next sync. Their access to the servers themselves is not changed.';
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
 
+  async function reset() {
+    const detail = 'Your changes, including passwords and keys you set, are replaced, and anything you deleted comes back.';
+    if (!(await confirm(`Reset "${item.name}" to shared?`, detail, 'Reset'))) return;
+    await run(async () => {
+      await api.shareReset(share.id, null);
+      await onchanged();
+    });
+  }
+
   async function leave() {
     const [title, detail, label] = share.mine
-      ? [`Stop sharing "${item.name}"?`, 'Everyone else loses it. Change any password or key they have already seen.', 'Stop sharing']
+      ? [`Stop sharing "${item.name}"?`, 'Everyone else loses it.', 'Stop sharing']
       : [`Leave "${item.name}"?`, 'It is removed from your vault.', 'Leave'];
     if (!(await confirm(title, detail, label))) return;
     await run(async () => {
@@ -82,16 +90,16 @@
   }
 </script>
 
-<Drawer title="Share {item.name}" {error} {action} {busy} {onclose} onsave={submit}>
+<Drawer title={theirs ? `${item.name}, shared with you` : `Share ${item.name}`} {error} {action} {busy} {onclose} onsave={submit}>
   {#if theirs}
-    <p class="muted">Shared by {share.owner}. You can {share.editor ? 'view, connect and edit' : 'view and connect'}.</p>
-    {#if share.editor}
-      <p class="muted">A password or key you set on a shared host stays on your devices. Ask {share.owner} to change the shared one.</p>
+    <p class="muted">Shared by {share.owner}. Changes you make are seen only by you. Their changes still arrive for everything you have not changed.</p>
+    {#if share.changed.length}
+      <button type="button" disabled={busy} onclick={reset}>Reset to shared ({share.changed.length} changed)</button>
     {/if}
     <button type="button" disabled={busy} onclick={leave}>Leave</button>
   {:else}
     <p class="muted">
-      The other person gets this {what}{item.kind === 'folder' ? ', its subgroups and hosts' : ''}, <strong>including saved passwords and private keys</strong>.
+      The other person gets this {what}{item.kind === 'folder' ? ', its subgroups and hosts' : ''}, but <strong>no passwords or private keys</strong>. They sign in with their own, and only your changes reach others.
     </p>
 
     <label>
@@ -106,20 +114,13 @@
         <span class="muted">Fingerprint <code>{person.fingerprint}</code></span>
         <span class="muted">Check that it matches the one on their Sync screen.</span>
       </div>
-      <label>
-        Access
-        <select bind:value={editor}>
-          <option value={false}>View and connect</option>
-          <option value={true}>View, connect and edit</option>
-        </select>
-      </label>
     {/if}
 
     {#if members.length}
       <h3>Shared with</h3>
       {#each members as member (member.account)}
         <div class="member">
-          <span><strong>{member.name}</strong><span class="muted">{member.email} · {member.editor ? 'can edit' : 'view only'}</span></span>
+          <span><strong>{member.name}</strong><span class="muted">{member.email}</span></span>
           <button type="button" disabled={busy} onclick={() => remove(member)}>Remove</button>
         </div>
       {/each}

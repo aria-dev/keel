@@ -281,7 +281,7 @@ fn host(id: &str, folder: &str) -> Host {
 }
 
 #[test]
-fn a_group_is_shared_edited_and_withdrawn() {
+fn a_group_is_shared_followed_and_withdrawn() {
     let dir = std::env::temp_dir().join(format!("tosh-share-{}", new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -314,16 +314,16 @@ fn a_group_is_shared_edited_and_withdrawn() {
 
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "Ben@example.com").unwrap();
     assert_eq!(person.name, "ben");
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, false).unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
 
     // Nothing arrives until it is accepted; what it holds can be seen first.
     let pending = tosh_sync::sync(&ben.slot, &ben.sync).unwrap().pending;
     assert!(ben.labels().is_empty() && ben.data().shares.is_empty() && ben.data().projects.is_empty());
     let [invite] = pending.as_slice() else { panic!("one share is waiting") };
-    assert_eq!((invite.owner.as_str(), invite.editor), ("asha@example.com", false));
+    assert_eq!(invite.owner, "asha@example.com");
     assert_eq!(invite.folders, ["servers", "databases"]);
-    let hosts: Vec<_> = invite.hosts.iter().map(|h| (h.label.as_str(), h.sign_in)).collect();
-    assert_eq!(hosts, [("web", "saved password"), ("db", "saved password")]);
+    let hosts: Vec<_> = invite.hosts.iter().map(|h| h.label.as_str()).collect();
+    assert_eq!(hosts, ["web", "db"]);
 
     // What changed since it was looked at is not accepted unseen.
     asha.update(|d| d.upsert_host(host("late", "servers"))).unwrap();
@@ -337,27 +337,50 @@ fn a_group_is_shared_edited_and_withdrawn() {
     assert_eq!(ben.labels(), ["web", "db"]);
     assert!(ben.data().projects.iter().any(|p| p.name == "Shared with me"));
 
-    // View only: nothing shared can be changed, other things can.
-    assert!(ben.update(|d| d.delete_host("web")).is_err());
-    assert!(ben.update(|d| d.delete_folder("databases")).is_err());
-    assert!(ben.update(|d| d.trust("secret.example.com", 22, "SHA256:x")).is_ok());
+    assert!(ben.data().hosts.iter().all(|h| h.auth == Auth::Inherit), "no password came with it");
 
-    asha.update(|d| d.upsert_host(host("cache", "databases"))).unwrap();
-    asha.sync();
-    ben.sync();
-    assert_eq!(ben.labels(), ["web", "db", "cache"]);
-
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
-    ben.sync();
-    ben.update(|d| d.delete_host("web")).unwrap();
+    // Ben's changes are his alone; Asha's still reach what he has not changed.
+    ben.update(|d| {
+        d.hosts[0].label = "bens web".into();
+        d.delete_host("db");
+    })
+    .unwrap();
     ben.sync();
     asha.sync();
-    assert_eq!(asha.labels(), ["db", "cache"]);
+    assert_eq!(asha.labels(), ["web", "db"]);
+    asha.update(|d| {
+        d.upsert_host(host("cache", "databases"));
+        d.hosts[0].username = "deploy".into();
+    })
+    .unwrap();
+    asha.sync();
+    ben.sync();
+    assert_eq!(ben.labels(), ["bens web", "cache"]);
+    assert_eq!(ben.data().hosts[0].username, "deploy");
+
+    // Ben's password is not sent to a new address until he allows it.
+    ben.update(|d| d.hosts[0].auth = Auth::Password { password: "bens-own".into() }).unwrap();
+    asha.update(|d| d.hosts[0].address = "moved.example.com".into()).unwrap();
+    asha.sync();
+    ben.sync();
+    let data = ben.data();
+    assert_eq!(data.hosts[0].address, "moved.example.com");
+    assert!(data.effective(&data.hosts[0]).auth == Auth::Auto);
+    assert!(data.withheld(&data.hosts[0]).is_some());
+
+    // The server takes no write from a member, whatever their app does.
+    {
+        let id = asha.data().shares[0].id.clone();
+        let doc = dir.join("server/shares").join(&id).join("doc.json");
+        let before = std::fs::read(&doc).unwrap();
+        ben.sync();
+        assert_eq!(std::fs::read(&doc).unwrap(), before);
+    }
 
     let held = std::fs::read_dir(dir.join("server/shares")).unwrap();
     for share in held {
         let text = std::fs::read_to_string(share.unwrap().path().join("doc.json")).unwrap_or_default();
-        assert!(!text.contains("hunter2") && !text.contains("secret.example.com"));
+        assert!(!text.contains("hunter2") && !text.contains("example.com"));
     }
 
     let id = asha.data().shares[0].id.clone();
@@ -368,7 +391,7 @@ fn a_group_is_shared_edited_and_withdrawn() {
     assert!(ben.labels().is_empty() && ben.data().shares.is_empty());
     assert!(!ben.data().projects.iter().any(|p| p.name == "Shared with me"));
     // The owner keeps everything.
-    assert_eq!(asha.labels(), ["db", "cache"]);
+    assert_eq!(asha.labels(), ["web", "db", "cache"]);
     assert!(asha.data().shares.is_empty());
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -420,7 +443,7 @@ fn a_share_cannot_claim_our_items_and_a_bad_one_does_not_hold_back_the_rest() {
     })
     .unwrap();
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    let share = |root: &str| tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person, true).unwrap();
+    let share = |root: &str| tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person).unwrap();
     let outcome = |device: &Device| tosh_sync::sync(&device.slot, &device.sync).unwrap();
     share("own");
     for _ in 0..2 {
@@ -517,7 +540,7 @@ fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
     })
     .unwrap();
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "x", &person, false).unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "x", &person).unwrap();
     ben.accept();
 
     // A later update names Ben's group, then the share ends.
@@ -530,7 +553,7 @@ fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
     let held: Vec<_> = ben.data().folders.iter().map(|f| f.id.clone()).collect();
     assert_eq!(held, ["own"], "Ben's group keeps its ID");
 
-    // A host moved between two shares is not deleted by an editor who sees the
+    // A host moved between two shares is not deleted by a member who sees the
     // arrival before the departure.
     asha.update(|d| {
         d.upsert_folder(group("y", None));
@@ -539,7 +562,7 @@ fn what_an_update_was_refused_is_never_taken_for_the_shares_own() {
     })
     .unwrap();
     for root in ["y", "z"] {
-        tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person, true).unwrap();
+        tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, root, &person).unwrap();
     }
     ben.accept();
     for (from, to) in [("y", "z"), ("z", "y")] {
@@ -583,7 +606,7 @@ fn a_members_own_key_stays_theirs() {
     })
     .unwrap();
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
     ben.accept();
 
     let mine = Auth::Key { key_id: "bens-key".into() };
@@ -647,7 +670,7 @@ fn a_declined_share_is_not_offered_again_on_any_device() {
     })
     .unwrap();
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    let share = || tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
+    let share = || tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
     share();
 
     // Ben's second device sees it waiting too.
@@ -725,7 +748,7 @@ fn shares_that_cannot_be_sent_for_want_of_an_email_count_as_unsynced() {
     })
     .unwrap();
     let person = tosh_sync::find_person(&asha.slot, &asha.sync, "ben@example.com").unwrap();
-    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person, true).unwrap();
+    tosh_sync::share(&asha.slot, &asha.sync, Root::Folder, "servers", &person).unwrap();
 
     provider.no_email.store(true, Ordering::SeqCst);
     let outcome = outcome(&asha);

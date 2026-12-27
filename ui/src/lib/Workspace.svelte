@@ -42,6 +42,8 @@
   let sidebar = $state(), hosts = $state(), keys = $state(), snippets = $state();
 
   let sharing = $state(null); // { kind: 'folder' | 'host', id, name }
+  // New shares to accept, and address changes to agree to.
+  const waiting = $derived(sync.pending.length + (tree?.shares ?? []).reduce((n, s) => n + s.withheld.length, 0));
   let reviewing = $state(false);
 
   const inTerminal = $derived(tabs.some((t) => t.id === view));
@@ -187,9 +189,9 @@
         <button class="ghost" title="Close tab" onclick={() => closeTab(tab.id)}><X size={14} /></button>
       </div>
     {/each}
-    {#if sync.pending.length}
+    {#if waiting}
       <button class="tab home invites" onclick={() => (reviewing = true)}>
-        <Inbox size={15} />Shares waiting ({sync.pending.length})
+        <Inbox size={15} />Shared with you ({waiting})
       </button>
     {/if}
     {#if inTerminal}
@@ -265,7 +267,7 @@
 {/if}
 
 {#if reviewing}
-  <Invites onclose={() => (reviewing = false)} onchanged={refresh} />
+  <Invites shares={tree.shares} onclose={() => (reviewing = false)} onchanged={refresh} />
 {/if}
 
 {#if editing}

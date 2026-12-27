@@ -51,6 +51,13 @@ Set either on a host or a group.
 Devices share one vault through your own server, reached over Tailscale. It syncs on unlock,
 after each change and every minute. See [server/README.md](server/README.md).
 
+## Sharing
+
+With an account sign-in, share a group or host with someone by email. Passwords and private keys are
+never shared; each person signs in with their own. Only the owner's changes reach others: yours stay
+on your devices until you choose **Reset to shared**. When the owner changes an address or port, or
+adds a host, your password or key is not sent there until you allow it.
+
 ## Snippets
 
 Save commands under Snippets. In a session, the Snippets button lists them: Paste types the command, Run also presses Enter.
