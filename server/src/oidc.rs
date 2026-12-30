@@ -110,7 +110,10 @@ impl Oidc {
     }
 
     pub(crate) async fn verify(&self, token: &str) -> Result<Account, Refused> {
-        let kid = decode_header(token).map_err(|_| Refused::Token)?.kid.ok_or(Refused::Token)?;
+        let kid = decode_header(token)
+            .map_err(|_| Refused::Token)?
+            .kid
+            .ok_or(Refused::Token)?;
         let key = self.key(&kid).await?;
 
         // Only RS256: never let the token choose how it is checked.
@@ -118,7 +121,9 @@ impl Oidc {
         rules.set_issuer(&[&self.issuer]);
         rules.set_audience(&[&self.client_id]);
         rules.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        let claims = decode::<Claims>(token, &key, &rules).map_err(|_| Refused::Token)?.claims;
+        let claims = decode::<Claims>(token, &key, &rules)
+            .map_err(|_| Refused::Token)?
+            .claims;
 
         if self.group.as_ref().is_some_and(|g| !claims.groups.contains(g)) {
             return Err(Refused::Group);
@@ -233,7 +238,7 @@ mod tests {
                 });
             }
         });
-        let oidc = Oidc::new(issuer, "tosh".into(), None).unwrap();
+        let oidc = Oidc::new(issuer, "keel".into(), None).unwrap();
         (Arc::new(oidc), calls, release)
     }
 

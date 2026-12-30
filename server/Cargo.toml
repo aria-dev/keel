@@ -1,7 +1,9 @@
 [package]
-name = "tosh-server"
+name = "keel-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

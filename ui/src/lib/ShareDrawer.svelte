@@ -75,7 +75,7 @@
   }
 
   async function remove(member) {
-    const detail = 'Tosh removes their key from the servers it added it to, and their copy goes at their next sync. Sessions already open stay open.';
+    const detail = 'Keel removes their key from the servers it added it to, and their copy goes at their next sync. Sessions already open stay open.';
     if (!(await confirm(`Remove ${member.email}?`, detail, 'Remove'))) return;
     await run(() => changing(() => api.shareRemove(share.id, member.account)));
   }
@@ -105,7 +105,7 @@
 
   async function leave() {
     const [title, detail, label] = share.mine
-      ? [`Stop sharing "${item.name}"?`, 'Everyone else loses it, and Tosh removes their keys from your servers.', 'Stop sharing']
+      ? [`Stop sharing "${item.name}"?`, 'Everyone else loses it, and Keel removes their keys from your servers.', 'Stop sharing']
       : [`Leave "${item.name}"?`, 'It is removed from your vault.', 'Leave'];
     if (!(await confirm(title, detail, label))) return;
     await run(async () => {
@@ -139,7 +139,7 @@
 
     {#if reached.length}
       <p class="muted">
-        Tosh gives them SSH access to {reached.map((h) => (h.username ? `${h.label} (as ${h.username})` : h.label)).join(', ')}, and to hosts you add here later, while your app is open.
+        Keel gives them SSH access to {reached.map((h) => (h.username ? `${h.label} (as ${h.username})` : h.label)).join(', ')}, and to hosts you add here later, while your app is open.
       </p>
       {#if reached.some((h) => !h.username)}
         <p class="error">Set a username on {reached.filter((h) => !h.username).map((h) => h.label).join(', ')}, or they cannot be given access there.</p>
@@ -152,7 +152,7 @@
       </label>
       <button type="button" class="primary" onclick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
       <p class="muted">
-        Send it to them yourself, outside Tosh. It works once, for 7 days, and only for {email}. They enter it with the key button at the top right, and the {what} opens for them.
+        Send it to them yourself, outside Keel. It works once, for 7 days, and only for {email}. They enter it with the key button at the top right, and the {what} opens for them.
       </p>
     {/if}
 

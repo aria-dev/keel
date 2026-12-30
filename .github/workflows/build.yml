@@ -1,0 +1,138 @@
+name: Build Desktop Apps
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "ui/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "ui/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-macos:
+    name: Build macOS (aarch64)
+    runs-on: macos-latest
+    env:
+      CI: "true"
+      MACOS_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-macos-aarch64
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Defaults to ad-hoc signing ("signingIdentity": "-" in apps/macos/tauri.conf.json).
+      # To enable Developer ID signing and notarization, configure repository secrets:
+      #   APPLE_CERTIFICATE (base64-encoded .p12)
+      #   APPLE_CERTIFICATE_PASSWORD
+      #   APPLE_SIGNING_IDENTITY
+      #   APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID (or APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_PATH)
+      - name: Build macOS app & DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run mac:build -- --target "${MACOS_TARGET}"
+
+      - name: Stage macOS artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/macos
+          bundle_dir="target/${MACOS_TARGET}/release/bundle"
+          cp "${bundle_dir}"/dmg/*.dmg artifacts/macos/
+          version="$(python3 -c 'import json; print(json.load(open("apps/macos/tauri.conf.json"))["version"])')"
+          app_path="$(echo "${bundle_dir}"/macos/*.app)"
+          ditto -c -k --sequesterRsrc --keepParent "${app_path}" "artifacts/macos/Keel_${version}_aarch64.app.zip"
+          ls -lh artifacts/macos/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keel-macos-aarch64
+          path: artifacts/macos/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    env:
+      CI: "true"
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-windows-x64
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows NSIS installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run windows:build -- --target "${WINDOWS_TARGET}"
+
+      - name: Stage Windows artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/windows
+          cp "target/${WINDOWS_TARGET}/release/bundle/nsis/"*-setup.exe artifacts/windows/
+          ls -lh artifacts/windows/
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: keel-windows-x64
+          path: artifacts/windows/*
+          if-no-files-found: error
+          retention-days: 14

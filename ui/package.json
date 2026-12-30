@@ -1,10 +1,11 @@
 {
-  "name": "tosh-ui",
+  "name": "keel-ui",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@lucide/svelte": "^1.96.0",

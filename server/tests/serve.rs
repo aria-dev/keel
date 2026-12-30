@@ -6,28 +6,27 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tosh_server::{Oidc, Store, router};
+use keel_server::{Oidc, Store, router};
 
 #[test]
 fn answers_are_private_small_requests_stay_small_and_sigterm_stops_it() {
-    let dir = std::env::temp_dir().join(format!("tosh-serve-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("keel-serve-{}", std::process::id()));
     let token = Store::new(&dir).unwrap().add_user("device").unwrap();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_tosh-server"))
+    let mut server = Command::new(env!("CARGO_BIN_EXE_keel-server"))
         .args(["serve", "127.0.0.1:0"])
-        .env("TOSH_SERVER_DATA", &dir)
-        .env_remove("TOSH_OIDC_ISSUER")
-        .env_remove("TOSH_OIDC_CLIENT_ID")
+        .env("KEEL_SERVER_DATA", &dir)
+        .env_remove("KEEL_OIDC_ISSUER")
+        .env_remove("KEEL_OIDC_CLIENT_ID")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     let url = format!("http://{}", line.trim().strip_prefix("listening on ").unwrap());
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let health = agent.get(format!("{url}/v1/health")).call().unwrap();
     assert_eq!(health.headers()["cache-control"], "no-store");
     assert_eq!(health.headers()["x-content-type-options"], "nosniff");
@@ -36,7 +35,10 @@ fn answers_are_private_small_requests_stay_small_and_sigterm_stops_it() {
     let post = |method: &str, body: String| {
         let request = ureq::http::Request::builder()
             .method(method)
-            .uri(format!("{url}/v1/{}", if method == "PUT" { "vault" } else { "activity" }))
+            .uri(format!(
+                "{url}/v1/{}",
+                if method == "PUT" { "vault" } else { "activity" }
+            ))
             .header("authorization", &bearer)
             .header("content-type", "application/json")
             .body(body)
@@ -79,10 +81,10 @@ fn sign_ins_stuck_on_the_provider_do_not_hold_up_others() {
         }
     });
 
-    let dir = std::env::temp_dir().join(format!("tosh-stuck-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("keel-stuck-{}", std::process::id()));
     let store = Store::new(&dir).unwrap();
     let token = store.add_user("device").unwrap();
-    let oidc = Oidc::new(issuer, "tosh".into(), None).unwrap();
+    let oidc = Oidc::new(issuer, "keel".into(), None).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let url = format!("http://{}/v1/vault", listener.local_addr().unwrap());

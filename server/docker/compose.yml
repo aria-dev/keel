@@ -1,17 +1,17 @@
-# The sync server and website behind an existing Traefik (or any HTTPS reverse proxy).
-name: tosh
+# The sync server behind an existing Traefik (or any HTTPS reverse proxy).
+name: keel
 
 services:
-  tosh-server:
+  keel-server:
     build:
       context: ../..
       dockerfile: server/docker/Dockerfile
-    image: tosh-server:local
-    container_name: tosh-server
+    image: keel-server:local
+    container_name: keel-server
     restart: unless-stopped
     env_file: .env
     volumes:
-      - data:/var/lib/tosh-server
+      - data:/var/lib/keel-server
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -20,32 +20,6 @@ services:
         limits:
           cpus: "0.50"
           memory: 192M
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "5"
-    networks: [proxy]
-
-  # The download website. Publish a macOS build by putting it and a
-  # release.json ({"version": "…", "file": "…"}) in web/releases/.
-  tosh-site:
-    build:
-      context: ../..
-      dockerfile: web/Dockerfile
-    image: tosh-site:local
-    container_name: tosh-site
-    restart: unless-stopped
-    volumes:
-      - ../../web/releases:/srv/releases:ro
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    deploy:
-      resources:
-        limits:
-          cpus: "0.50"
-          memory: 128M
     logging:
       driver: json-file
       options:

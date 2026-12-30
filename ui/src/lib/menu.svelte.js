@@ -17,7 +17,7 @@ const isTextField = (target) =>
   !!target.closest?.('textarea, input:not([type=checkbox], [type=radio], [type=file]), [contenteditable]:not([contenteditable=false])') &&
   !target.closest('.xterm');
 
-/** For the window: hides the webview's menu wherever Tosh has nothing of its own to show. */
+/** For the window: hides the webview's menu wherever Keel has nothing of its own to show. */
 export function suppressNativeMenu(event) {
   if (!isTextField(event.target)) event.preventDefault();
 }

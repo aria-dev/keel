@@ -137,9 +137,9 @@
   {#if sharedAccess}
     <article class="card">
       <div class="main">
-        <span class="badge" style:background={colour('tosh')}><KeyRound size={20} /></span>
+        <span class="badge" style:background={colour('keel')}><KeyRound size={20} /></span>
         <span class="text">
-          <strong>Your Tosh key for shared servers</strong>
+          <strong>Your Keel key for shared servers</strong>
           <span class="muted">Used on {sharedAccess.hosts.length} {sharedAccess.hosts.length === 1 ? 'server' : 'servers'} shared with you. Owners give it access; the private half stays in your vault.</span>
           <span class="muted mono">{sharedAccess.fingerprint}</span>
         </span>

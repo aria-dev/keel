@@ -7,9 +7,9 @@ use axum::Router;
 use axum::routing::get;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use keel_server::{Oidc, Store, router};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use serde_json::{Value, json};
-use tosh_server::{Oidc, Store, router};
 
 struct Fixture {
     _runtime: tokio::runtime::Runtime,
@@ -56,9 +56,9 @@ impl Fixture {
         static STARTED: AtomicU32 = AtomicU32::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let unique = format!("{nanos}-{}", STARTED.fetch_add(1, Ordering::Relaxed));
-        let dir = std::env::temp_dir().join(format!("tosh-sharing-{}-{unique}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("keel-sharing-{}-{unique}", std::process::id()));
         let (listener, server) = bind();
-        let oidc = Oidc::new(issuer.clone(), "tosh".into(), None).unwrap();
+        let oidc = Oidc::new(issuer.clone(), "keel".into(), None).unwrap();
         serve(listener, router(Store::new(&dir).unwrap(), Some(configure(oidc))));
         Self {
             _runtime: runtime,
@@ -76,7 +76,7 @@ impl Fixture {
     fn token_verified(&self, subject: &str, email: Option<&str>, verified: Value) -> String {
         let mut claims = json!({
             "iss": self.issuer,
-            "aud": "tosh",
+            "aud": "keel",
             "sub": subject,
             "preferred_username": subject,
             "email_verified": verified,
@@ -203,10 +203,7 @@ fn only_members_can_use_a_share_and_only_as_far_as_their_role() {
     assert_eq!(f.call(&viewer, "GET", &share, None).0, 404);
     assert_eq!(f.call(&viewer, "GET", "/v1/shares", None), (200, json!([])));
     assert_eq!(f.call(&editor, "DELETE", &member(&editor_id), None).0, 204);
-    assert_eq!(
-        f.call(&editor, "GET", &share, None).0,
-        404
-    );
+    assert_eq!(f.call(&editor, "GET", &share, None).0, 404);
 
     // Nothing from a request reaches the file system unchecked.
     for bad in [
@@ -257,7 +254,16 @@ fn people_are_found_by_the_email_in_their_token() {
     let asha = f.token("asha", Some("asha@example.com"));
 
     // Signed in but not published.
-    assert_eq!(f.call(&asha, "POST", "/v1/people", Some(json!({ "email": "asha@example.com" }))).0, 404);
+    assert_eq!(
+        f.call(
+            &asha,
+            "POST",
+            "/v1/people",
+            Some(json!({ "email": "asha@example.com" }))
+        )
+        .0,
+        404
+    );
     assert_eq!(f.call(&f.token("x", None), "PUT", "/v1/me", key.clone()).0, 422);
     let long = Some(json!({ "public_key": "a".repeat(65) }));
     assert_eq!(f.call(&asha, "PUT", "/v1/me", long).0, 400);
@@ -265,7 +271,16 @@ fn people_are_found_by_the_email_in_their_token() {
     f.publish(&asha, "Asha@Example.com");
     let other = f.token("other", Some("ASHA@example.com"));
     assert_eq!(f.call(&other, "PUT", "/v1/me", key.clone()).0, 200);
-    assert_eq!(f.call(&asha, "POST", "/v1/people", Some(json!({ "email": "asha@example.com" }))).0, 409);
+    assert_eq!(
+        f.call(
+            &asha,
+            "POST",
+            "/v1/people",
+            Some(json!({ "email": "asha@example.com" }))
+        )
+        .0,
+        409
+    );
 
     // Token accounts may sync but not share.
     let token = Store::new(&f.dir).unwrap().add_user("device").unwrap();
@@ -296,7 +311,10 @@ fn a_verified_email_can_be_required_for_sharing() {
         assert_eq!(f.call(&claimant, method, path, body).0, 422, "{method} {path}");
     }
     assert_eq!(f.call(&claimant, "GET", "/v1/vault", None).0, 200);
-    assert_eq!(f.call(&asha, "POST", "/v1/people", wanted("asha@example.com")).1["account"], asha_id);
+    assert_eq!(
+        f.call(&asha, "POST", "/v1/people", wanted("asha@example.com")).1["account"],
+        asha_id
+    );
 
     // Some providers send the claim as text.
     let ravi = f.token_verified("ravi", Some("ravi@example.com"), "true".into());
@@ -398,17 +416,30 @@ fn an_invite_is_for_one_email_and_works_once() {
     assert_eq!(invite(&f, &owner, &again, SHARE, "asha@example.com", "p"), 204);
     assert_eq!(redeem(&f, &asha, &again, "newer", "proof-2"), 204);
     let entry = member(&f, &owner, &asha_id);
-    assert_eq!((&entry["proof"], &entry["ssh_key"]), (&json!("proof-2"), &json!("ssh-ed25519 AAA")));
+    assert_eq!(
+        (&entry["proof"], &entry["ssh_key"]),
+        (&json!("proof-2"), &json!("ssh-ed25519 AAA"))
+    );
     let seat = format!("/v1/shares/{SHARE}/members/{asha_id}");
-    assert_eq!(f.call(&owner, "PUT", &seat, Some(json!({ "sealed_key": "resealed" }))).0, 204);
+    assert_eq!(
+        f.call(&owner, "PUT", &seat, Some(json!({ "sealed_key": "resealed" })))
+            .0,
+        204
+    );
     let entry = member(&f, &owner, &asha_id);
-    assert_eq!((&entry["proof"], &entry["ssh_key"]), (&json!("proof-2"), &json!("ssh-ed25519 AAA")));
+    assert_eq!(
+        (&entry["proof"], &entry["ssh_key"]),
+        (&json!("proof-2"), &json!("ssh-ed25519 AAA"))
+    );
 
     // The owner cannot overwrite their own key with a code.
     let own = invite_id(3);
     assert_eq!(invite(&f, &owner, &own, SHARE, "owner@example.com", "p"), 204);
     assert_eq!(redeem(&f, &owner, &own, "broken", "p"), 403);
-    assert_eq!(f.call(&owner, "GET", "/v1/shares", None).1[0]["sealed_key"], "for-owner");
+    assert_eq!(
+        f.call(&owner, "GET", "/v1/shares", None).1[0]["sealed_key"],
+        "for-owner"
+    );
 
     std::fs::remove_dir_all(&f.dir).unwrap();
 }
@@ -453,7 +484,11 @@ fn invites_end_when_they_expire_or_are_withdrawn() {
     make(4, "ASHA@example.com");
     make(5, "ravi@example.com");
     let seat = format!("/v1/shares/{SHARE}/members/{asha_id}");
-    assert_eq!(f.call(&asha, "DELETE", &format!("/v1/invites/{}", invite_id(4)), None).0, 403);
+    assert_eq!(
+        f.call(&asha, "DELETE", &format!("/v1/invites/{}", invite_id(4)), None)
+            .0,
+        403
+    );
     assert_eq!(f.call(&owner, "DELETE", &seat, None).0, 204);
     gone(4);
     assert!(f.dir.join("invites").join(format!("{}.json", invite_id(5))).exists());
@@ -493,7 +528,11 @@ fn invites_are_limited_in_size_and_number() {
         assert_eq!(invite(&f, &owner, &invite_id(n), SHARE, to, "p"), 204);
     }
     assert_eq!(invite(&f, &owner, &invite_id(150), SHARE, to, "p"), 507);
-    assert_eq!(f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(100)), None).0, 204);
+    assert_eq!(
+        f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(100)), None)
+            .0,
+        204
+    );
     assert_eq!(invite(&f, &owner, &invite_id(150), SHARE, to, "p"), 204);
 
     // A full share takes no one new through a code either.
@@ -507,7 +546,11 @@ fn invites_are_limited_in_size_and_number() {
     let ravi = f.token("ravi", Some("ravi@example.com"));
     f.publish(&ravi, "ravi@example.com");
     let last = invite_id(200);
-    assert_eq!(f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(101)), None).0, 204);
+    assert_eq!(
+        f.call(&owner, "DELETE", &format!("/v1/invites/{}", invite_id(101)), None)
+            .0,
+        204
+    );
     assert_eq!(invite(&f, &owner, &last, SHARE, "ravi@example.com", "p"), 204);
     assert_eq!(redeem(&f, &ravi, &last, "k", "p"), 507);
     assert_eq!(redeem(&f, &asha, &invite_id(102), "k", "p"), 204);
@@ -527,7 +570,9 @@ fn a_code_used_by_many_requests_at_once_works_once() {
     assert_eq!(invite(&f, &owner, &id, SHARE, "asha@example.com", "p"), 204);
 
     let mut answers: Vec<u16> = std::thread::scope(|scope| {
-        let running: Vec<_> = (0..8).map(|_| scope.spawn(|| redeem(&f, &asha, &id, "k", "p"))).collect();
+        let running: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| redeem(&f, &asha, &id, "k", "p")))
+            .collect();
         running.into_iter().map(|t| t.join().unwrap()).collect()
     });
     answers.sort();
@@ -558,7 +603,10 @@ fn a_reset_empties_one_account_and_leaves_the_others_alone() {
     assert_eq!(invite(&f, &asha, &invite_id(1), mine, "ravi@example.com", "p"), 204);
     assert_eq!(invite(&f, &ravi, &invite_id(2), theirs, to, "p"), 204);
     assert_eq!(invite(&f, &ravi, &invite_id(3), other, to, "p"), 204);
-    assert_eq!(invite(&f, &ravi, &invite_id(4), theirs, "someone@example.com", "p"), 204);
+    assert_eq!(
+        invite(&f, &ravi, &invite_id(4), theirs, "someone@example.com", "p"),
+        204
+    );
 
     let vault = |token: &str| f.call(token, "GET", "/v1/vault", None).1;
     let put = |token: &str, base: u64, text: &str| {

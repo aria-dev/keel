@@ -67,7 +67,7 @@
       </select>
     </label>
   </div>
-  <AuthFields bind:kind bind:password bind:keyId {keys} group={defaults.auth} toshKey={sharedAccess?.hosts.includes(initial.id) ? sharedAccess.fingerprint : null} keepsPassword={initial.auth_kind === 'password'} />
+  <AuthFields bind:kind bind:password bind:keyId {keys} group={defaults.auth} keelKey={sharedAccess?.hosts.includes(initial.id) ? sharedAccess.fingerprint : null} keepsPassword={initial.auth_kind === 'password'} />
   <SessionFields bind:mosh bind:tmux group={defaults} />
 </Drawer>
 

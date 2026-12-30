@@ -7,14 +7,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY apps apps
 COPY server server
-COPY web/server web/server
 # Leave some of the machine for whatever else it is running.
-RUN cargo build --release --locked --jobs 2 -p tosh-server
+RUN cargo build --release --locked --jobs 2 -p keel-server
 
 FROM alpine:3.22
-RUN adduser -D -H -u 10001 tosh && install -d -o tosh -g tosh -m 700 /var/lib/tosh-server
-COPY --from=build /src/target/release/tosh-server /usr/local/bin/tosh-server
-USER tosh
+RUN adduser -D -H -u 10001 keel && install -d -o keel -g keel -m 700 /var/lib/keel-server
+COPY --from=build /src/target/release/keel-server /usr/local/bin/keel-server
+USER keel
 # No published port: only the reverse proxy on the shared network reaches it.
-ENTRYPOINT ["tosh-server"]
+ENTRYPOINT ["keel-server"]
 CMD ["serve", "0.0.0.0:8787"]

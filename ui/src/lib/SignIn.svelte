@@ -1,4 +1,4 @@
-<!-- One button for the usual server; another server or a token on request. -->
+<!-- Server and token inputs when no default server is configured; collapsed otherwise. -->
 <script>
   import { api, DEFAULT_SERVER } from './api.js';
 
@@ -42,15 +42,19 @@
   <p class="muted">Finish signing in, then come back here…</p>
   <button type="button" onclick={api.syncSignInCancel}>Cancel</button>
 {:else}
-  <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in</button>
-{/if}
-{#if !account && !waiting}
-  <details bind:open={other}>
-    <summary class="muted">Use another server</summary>
+  {#if !DEFAULT_SERVER}
     <label>Server <input bind:value={server} placeholder="https://sync.example.com" spellcheck="false" autocapitalize="off" /></label>
     <label>Or paste a token <input type="password" bind:value={token} autocomplete="off" /></label>
-  </details>
-  {#if !other && server !== DEFAULT_SERVER}<p class="muted">Server: {server}</p>{/if}
+  {/if}
+  <button type="button" class={onsignedin ? 'primary' : ''} onclick={signIn}>Sign in</button>
+  {#if DEFAULT_SERVER}
+    <details bind:open={other}>
+      <summary class="muted">Use another server</summary>
+      <label>Server <input bind:value={server} placeholder="https://sync.example.com" spellcheck="false" autocapitalize="off" /></label>
+      <label>Or paste a token <input type="password" bind:value={token} autocomplete="off" /></label>
+    </details>
+    {#if !other && server !== DEFAULT_SERVER}<p class="muted">Server: {server}</p>{/if}
+  {/if}
 {/if}
 
 <style>

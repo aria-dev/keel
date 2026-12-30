@@ -1,4 +1,4 @@
-//! The Tosh sync server. It holds vaults it cannot read and checks that an
+//! The Keel sync server. It holds vaults it cannot read and checks that an
 //! upload is based on the latest copy; devices do the merging.
 
 mod limits;
@@ -286,7 +286,7 @@ pub fn router(store: Store, oidc: Option<Oidc>) -> Router {
         // Added last, so it runs first.
         .route_layer(from_fn_with_state(app.clone(), authenticate));
     Router::new()
-        .route("/v1/health", get(|| async { "tosh-server" }))
+        .route("/v1/health", get(|| async { "keel-server" }))
         .route("/v1/auth", get(methods))
         .route("/v1/activity", post(record))
         .merge(sharing::routes())

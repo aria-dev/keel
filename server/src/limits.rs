@@ -118,7 +118,10 @@ pub(crate) async fn one_of_few(
     let bytes = to_bytes(body, usize::MAX)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Response::from_parts(parts, Body::from(hold(bytes, permit, turns.send_time, cut))))
+    Ok(Response::from_parts(
+        parts,
+        Body::from(hold(bytes, permit, turns.send_time, cut)),
+    ))
 }
 
 /// The whole upload, with its share of `READ_AHEAD`. Fails if the sender goes

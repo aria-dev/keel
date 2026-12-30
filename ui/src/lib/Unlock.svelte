@@ -36,11 +36,11 @@
   const choosing = $derived(creating || recovering);
 
   const title = $derived(
-    signingIn ? 'Welcome to Tosh'
+    signingIn ? 'Welcome to Keel'
     : downloading ? 'Unlock your vault'
     : creating ? 'Create a master password'
     : recovering ? 'Reset your password'
-    : 'Tosh is locked',
+    : 'Keel is locked',
   );
 
   /** Signed in: the server's copy decides whether to unlock it or start one. */
@@ -136,13 +136,13 @@
         {#if synced}
           <p>What was last synced stays on {synced.server}. You need {synced.account ? 'to sign in' : 'your token'} and the master password to get it back. Changes not yet synced are lost.</p>
         {:else}
-          <p><strong>If this device does not sync, everything in Tosh is lost for good.</strong> Anything synced stays on the server.</p>
+          <p><strong>If this device does not sync, everything in Keel is lost for good.</strong> Anything synced stays on the server.</p>
         {/if}
       </EraseConfirm>
     {:else if erasing === 'server'}
       <EraseConfirm title="Start afresh" action="Erase the server's vault" onconfirm={eraseServer} oncancel={() => (erasing = null)}>
         <p>Deletes the vault on the server, with all the hosts, keys and snippets in it. This cannot be undone.</p>
-        <p>What you share ends and you leave what others shared. <strong>SSH keys Tosh added to your servers for others stay there</strong>: remove the lines ending <code>tosh:their email</code> from <code>authorized_keys</code> yourself.</p>
+        <p>What you share ends and you leave what others shared. <strong>SSH keys Keel added to your servers for others stay there</strong>: remove the lines ending <code>keel:their email</code> from <code>authorized_keys</code> yourself.</p>
         <p>Your other devices stop syncing and keep their own copies. You then create a new master password.</p>
       </EraseConfirm>
     {:else}
@@ -153,7 +153,7 @@
       {#if signingIn}
         <p class="muted">Sign in to get your hosts and keys on every device.</p>
       {:else if creating}
-        <p class="muted">It encrypts everything Tosh stores{skipped ? '' : ' before it leaves this device'}. It is separate from your sign-in password, and nobody can reset it for you.</p>
+        <p class="muted">It encrypts everything Keel stores{skipped ? '' : ' before it leaves this device'}. It is separate from your sign-in password, and nobody can reset it for you.</p>
       {:else if downloading}
         <p class="muted">Enter the master password you chose on your other device.</p>
       {/if}

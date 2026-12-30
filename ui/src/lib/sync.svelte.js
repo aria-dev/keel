@@ -110,7 +110,7 @@ export function startSync(onChanged, isAllowed) {
   // Outside the caller's effect, so reading state here does not restart it.
   queueMicrotask(() => loadStatus().then(syncNow));
   const timer = setInterval(syncNow, EVERY);
-  // Coming back to Tosh, what others changed is wanted straight away.
+  // Coming back to Keel, what others changed is wanted straight away.
   window.addEventListener('focus', syncNow);
   return () => {
     window.removeEventListener('focus', syncNow);

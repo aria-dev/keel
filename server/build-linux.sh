@@ -7,7 +7,7 @@ mkdir -p dist
 # On an ARM machine this runs under emulation and is slow.
 docker run --rm --platform linux/amd64 \
   -v "$PWD":/src:ro -v "$PWD/dist":/out \
-  -v tosh-cargo:/usr/local/cargo/registry -v tosh-target-amd64:/target \
+  -v keel-cargo:/usr/local/cargo/registry -v keel-target-amd64:/target \
   -e CARGO_TARGET_DIR=/target \
   -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   -w /src rust:1-slim sh -c '
@@ -16,5 +16,5 @@ docker run --rm --platform linux/amd64 \
     apt-get update -qq && apt-get install -qq -y musl-tools >/dev/null
     export CC_x86_64_unknown_linux_musl=musl-gcc
     rustup target add x86_64-unknown-linux-musl
-    cargo build --release --locked -p tosh-server --target x86_64-unknown-linux-musl
-    cp /target/x86_64-unknown-linux-musl/release/tosh-server /out/'
+    cargo build --release --locked -p keel-server --target x86_64-unknown-linux-musl
+    cp /target/x86_64-unknown-linux-musl/release/keel-server /out/'

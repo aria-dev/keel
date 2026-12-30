@@ -1,10 +1,10 @@
 <script>
   import { untrack } from 'svelte';
 
-  // `toshKey` is the fingerprint of the key Tosh uses on its own for a host shared with us.
-  let { kind = $bindable(), password = $bindable(), keyId = $bindable(), keys, group, keepsPassword, toshKey } = $props();
+  // `keelKey` is the fingerprint of the key Keel uses on its own for a host shared with us.
+  let { kind = $bindable(), password = $bindable(), keyId = $bindable(), keys, group, keepsPassword, keelKey } = $props();
 
-  const AUTOMATIC = $derived(toshKey ? 'Your Tosh key for shared servers' : 'Automatic, like ssh (Tailscale, config keys, agent)');
+  const AUTOMATIC = $derived(keelKey ? 'Your Keel key for shared servers' : 'Automatic, like ssh (Tailscale, config keys, agent)');
 
   const groupChoice = $derived.by(() => {
     if (!group) return '';
@@ -20,14 +20,14 @@
 
 <label>Sign in with
   <select bind:value={kind}>
-    <option value="inherit">{group && !(toshKey && group.kind !== 'key' && group.kind !== 'password') ? `From group ${group.from}: ${groupChoice}` : AUTOMATIC}</option>
+    <option value="inherit">{group && !(keelKey && group.kind !== 'key' && group.kind !== 'password') ? `From group ${group.from}: ${groupChoice}` : AUTOMATIC}</option>
     {#if group || kind === 'auto'}<option value="auto">{AUTOMATIC}</option>{/if}
     <option value="password">Password</option>
     <option value="key">SSH key</option>
   </select>
 </label>
-{#if toshKey && (kind === 'inherit' || kind === 'auto') && group?.kind !== 'key' && group?.kind !== 'password'}
-  <p class="muted">The owner gave this key access; it is the same for every server shared with you. <span class="mono">{toshKey}</span></p>
+{#if keelKey && (kind === 'inherit' || kind === 'auto') && group?.kind !== 'key' && group?.kind !== 'password'}
+  <p class="muted">The owner gave this key access; it is the same for every server shared with you. <span class="mono">{keelKey}</span></p>
 {/if}
 {#if kind === 'password'}
   <label>Password <input type="password" bind:value={password} placeholder={keepsPassword ? 'unchanged' : ''} required={!keepsPassword} /></label>

@@ -151,7 +151,11 @@ impl Store {
         let label = dir.join("name");
         if fs::read_to_string(&label).ok().as_deref() != Some(name) {
             private_dir(&dir)?;
-            private().write(true).truncate(true).open(label)?.write_all(name.as_bytes())?;
+            private()
+                .write(true)
+                .truncate(true)
+                .open(label)?
+                .write_all(name.as_bytes())?;
         }
         Ok(id)
     }
@@ -693,7 +697,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> (PathBuf, Store) {
-        let dir = std::env::temp_dir().join(format!("tosh-store-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("keel-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         (dir.clone(), Store::new(dir).unwrap())
     }
@@ -840,7 +844,11 @@ mod tests {
             store.save("me", base, "x".repeat(1000)).unwrap().unwrap();
         }
         let history = dir.join("users/me/history");
-        let kept = || (1..=5).filter(|r| history.join(format!("{r}.json")).exists()).collect::<Vec<u64>>();
+        let kept = || {
+            (1..=5)
+                .filter(|r| history.join(format!("{r}.json")).exists())
+                .collect::<Vec<u64>>()
+        };
         assert_eq!(kept(), [1, 2, 3, 4, 5]);
         trim_history(&history, 5, 3500).unwrap();
         assert_eq!(kept(), [3, 4, 5]);

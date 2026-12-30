@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest an improvement or new capability for Keel
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is missing or harder than it should be?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like this to work.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - SSH / terminal sessions
+        - Vault & encryption
+        - Sync & sharing
+        - UI / shortcuts
+        - keel-server / self-hosting
+        - Packaging / platforms
+        - Other
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional — any workarounds or other approaches you considered.

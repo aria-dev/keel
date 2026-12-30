@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ui:
+    name: UI (test & build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run UI tests
+        run: npm test -w ui
+
+      - name: Build UI
+        run: npm run build -w ui
+
+  rust-fmt:
+    name: Rust (fmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  rust-check:
+    name: Rust (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux core & server
+            os: ubuntu-latest
+            packages: -p keel-core -p keel-ssh -p keel-sync -p keel-server
+            build_ui: false
+          - label: macOS app
+            os: macos-latest
+            packages: -p keel-app -p keel-macos
+            build_ui: true
+          - label: Windows app
+            os: windows-latest
+            packages: -p keel-app -p keel-windows
+            build_ui: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # tauri::generate_context!() expects ui/dist to exist when compiling the desktop shells.
+      - uses: actions/setup-node@v4
+        if: matrix.build_ui
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install UI dependencies & build
+        if: matrix.build_ui
+        run: |
+          npm ci
+          npm run build -w ui
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Run tests
+        run: cargo test ${{ matrix.packages }} --locked
+
+      - name: Run clippy
+        run: cargo clippy ${{ matrix.packages }} --all-targets --locked -- -D warnings
+
+  server-docker:
+    name: Server Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build server Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/docker/Dockerfile
+          push: false
+          load: false
+          tags: keel-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

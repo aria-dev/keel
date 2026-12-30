@@ -1,4 +1,4 @@
-// Webviews do not provide window.prompt or window.confirm, so Tosh draws its own.
+// Webviews do not provide window.prompt or window.confirm, so Keel draws its own.
 export const dialog = $state({ current: null });
 
 const show = (options) =>

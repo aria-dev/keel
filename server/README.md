@@ -23,8 +23,7 @@ cp server/docker/.env.example server/docker/.env   # then fill it in
 docker compose -f server/docker/compose.yml up -d --build
 ```
 
-Route your HTTPS hostname to `http://tosh-server:8787`. For a Traefik that uses the file
-provider, `server/docker/add-route.sh <dynamic.yml> <hostname>` does that.
+Route your HTTPS hostname to `http://keel-server:8787`.
 
 ## Accounts
 
@@ -32,13 +31,13 @@ People can sign in with accounts from your OIDC provider: see [AUTHENTIK.md](AUT
 Or, without a provider, give out tokens. Run on the host:
 
 ```sh
-sudo -u tosh tosh-server add-user <name>      # prints the token once
-sudo -u tosh tosh-server remove-user <name>   # ends access, keeps the data
-sudo -u tosh tosh-server activity <name>      # connection log, if the device sends it
-sudo -u tosh tosh-server accounts             # signed-in accounts and their folders
+sudo -u keel keel-server add-user <name>      # prints the token once
+sudo -u keel keel-server remove-user <name>   # ends access, keeps the data
+sudo -u keel keel-server activity <name>      # connection log, if the device sends it
+sudo -u keel keel-server accounts             # signed-in accounts and their folders
 ```
 
-Then in Tosh open **Sync**, or on a new device sign in on the first screen: Tosh asks for your master password if the account has a vault, and creates one if not.
+Then in Keel open **Sync**, or on a new device sign in on the first screen: Keel asks for your master password if the account has a vault, and creates one if not.
 
 ## Sharing
 
@@ -64,8 +63,8 @@ read. Shares carry no passwords or private keys.
 
 ### Requiring a verified email
 
-`TOSH_OIDC_REQUIRE_VERIFIED_EMAIL=true` (default `false`) allows sharing only when the sign-in
-token has `email_verified` true. Set it in `/etc/tosh-server.env` or `docker/.env` and restart.
+`KEEL_OIDC_REQUIRE_VERIFIED_EMAIL=true` (default `false`) allows sharing only when the sign-in
+token has `email_verified` true. Set it in `/etc/keel-server.env` or `docker/.env` and restart.
 Vault sync is not affected. Some providers send `false` or nothing unless configured, so check
 yours first.
 
@@ -110,7 +109,7 @@ master password or recovery key turns up, stop the server and run as its user, w
 to restore. The revision must end up higher than the current one:
 
 ```sh
-cd /var/lib/tosh-server/users/<account>
+cd /var/lib/keel-server/users/<account>
 jq -c --argjson now "$(jq .revision vault.json)" '.revision = $now + 1' reset-vaults/N.json > restore.tmp
 mv restore.tmp vault.json
 ```
@@ -120,7 +119,7 @@ shares and pending invites are not restored; the owners have to add the account 
 
 ## What is stored
 
-In `/var/lib/tosh-server`: hashes of the tokens and, per account, the encrypted vault,
+In `/var/lib/keel-server`: hashes of the tokens and, per account, the encrypted vault,
 its last 20 versions (`history/`, up to 64 MB, so fewer of a large vault) and the connection log.
 
 - Anyone who copies the vault file can try passwords against it offline, so use a long master password.

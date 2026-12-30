@@ -1,0 +1,38 @@
+[Unit]
+Description=Keel sync server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+# Keep retrying until Tailscale has its address after a boot.
+StartLimitIntervalSec=0
+
+[Service]
+# LISTEN is the machine's Tailscale address, so the server is not exposed publicly.
+EnvironmentFile=/etc/keel-server.env
+ExecStart=/usr/local/bin/keel-server serve ${LISTEN}
+User=keel
+Group=keel
+StateDirectory=keel-server
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=5
+MemoryMax=192M
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

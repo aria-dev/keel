@@ -27,7 +27,7 @@
 
   let { onlock, onsignedout, locked } = $props();
 
-  const SIDEBAR_KEY = 'tosh.sidebar-collapsed';
+  const SIDEBAR_KEY = 'keel.sidebar-collapsed';
   const onMac = navigator.userAgent.includes('Macintosh');
 
   let tree = $state({ projects: [], folders: [], hosts: [], keys: [], snippets: [] });
